@@ -23,7 +23,8 @@ use bento_win::desktop::{DesktopLayer, allow_mixed_dpi_hosting};
 use bento_win::dirwatch::{DirWatcher, FsChange};
 use bento_win::gfx::Gfx;
 use bento_win::hooks::{
-    ForegroundHook, HitData, MouseEvent, MouseHookThread, set_hit_data, unpack_point,
+    ForegroundHook, HitData, LocationHook, MouseEvent, MouseHookThread, set_hit_data,
+    unpack_point,
 };
 use bento_win::hotkey::HotkeyRegistration;
 use bento_win::tray::{TrayEvent, TrayIcon};
@@ -50,6 +51,9 @@ pub const WM_FOREGROUND: u32 = msg::WM_APP + 9;
 pub const WM_WALLPAPER: u32 = msg::WM_APP + 10;
 /// One per screen refresh while an animation runs (see [`App::start_frames`]).
 pub const WM_FRAME: u32 = msg::WM_APP + 11;
+/// Something moved in the desktop list view (see [`on_desk_location`]).
+/// `wparam` is 1 when the list view window itself moved or was resized.
+pub const WM_DESK_MOVED: u32 = msg::WM_APP + 12;
 
 /// Timers of the main window. None of them repeats while the app is idle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,12 +75,17 @@ pub enum Timer {
     Resync = 12,
 }
 
-/// Delays between the icon snapshots taken after a display change. Explorer
-/// rearranges the desktop icons by itself a few seconds after the monitors
-/// change (KVM switch, screen unplugged or woken up): without fresh positions
-/// Bento Desk believes its icons are still in their fences and leaves them
-/// on the free desktop.
-const RESYNC_DELAYS: [u32; 4] = [800, 1500, 3000, 6000];
+/// Display transitions (KVM switch, screen unplugged or woken up): each time
+/// the desktop list view is resized, Explorer moves the icons that fall
+/// outside it (the parked ones) or restores the positions it saved for the
+/// new resolution, sometimes several times in a row. Bento Desk then reads
+/// the real positions every [`RESYNC_FAST_MS`] during [`RESYNC_FAST_SPAN`]
+/// ms, and at once when Explorer reports an icon move, so the icons are
+/// back in their fences before the screens show them for long.
+const RESYNC_FAST_SPAN: u64 = 3000;
+const RESYNC_FAST_MS: u32 = 120;
+/// Slower checks after the fast phase, for late moves.
+const RESYNC_DELAYS: [u32; 3] = [1500, 3000, 6000];
 
 impl Timer {
     fn from(id: usize) -> Option<Timer> {
@@ -167,6 +176,16 @@ pub fn uninstall() {
 }
 
 static MAIN_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Desktop list view watched by the location hook.
+static LISTVIEW_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn on_desk_location(h: Hwnd, obj: i32, _child: i32) {
+    if h.0 != LISTVIEW_HWND.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let main = Hwnd(MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed));
+    main.post(WM_DESK_MOVED, usize::from(obj == 0), 0);
+}
 
 fn on_foreground(h: Hwnd) {
     let main = Hwnd(MAIN_HWND.load(std::sync::atomic::Ordering::Relaxed));
@@ -202,6 +221,8 @@ pub struct App {
     pub fences: Vec<FenceUi>,
     pub hook: Option<MouseHookThread>,
     _fg_hook: Option<ForegroundHook>,
+    /// Moves and resizes of the desktop list view (display transitions).
+    desk_hook: Option<LocationHook>,
     pub desktop_fg: bool,
     watchers: Vec<DirWatcher>,
     pub fs_tx: Sender<(u64, Vec<FsChange>)>,
@@ -233,7 +254,9 @@ pub struct App {
     pub pending_new: HashMap<String, u64>,
     pub pending_deleted: HashSet<String>,
     pub check_user_moves: bool,
-    /// Next entry of [`RESYNC_DELAYS`] after a display change.
+    /// End of the fast resync phase (tick, ms), see [`RESYNC_FAST_SPAN`].
+    pub resync_until: u64,
+    /// Next entry of [`RESYNC_DELAYS`] after the fast phase.
     pub resync_step: usize,
     pub first_snapshot: bool,
     pub retries: u32,
@@ -284,6 +307,7 @@ impl App {
             fences: Vec::new(),
             hook: None,
             _fg_hook: None,
+            desk_hook: None,
             desktop_fg: false,
             watchers: Vec::new(),
             fs_tx,
@@ -319,7 +343,8 @@ impl App {
             pending_new: HashMap::new(),
             pending_deleted: HashSet::new(),
             check_user_moves: false,
-            resync_step: 0,
+            resync_until: 0,
+            resync_step: RESYNC_DELAYS.len(),
             first_snapshot: true,
             retries: 0,
             listing_token: 0,
@@ -511,6 +536,12 @@ impl App {
                 self.connected = false;
                 self.first_snapshot = true;
                 self.worker.send(Cmd::Connect(layer.listview));
+                self.desk_hook = None;
+                LISTVIEW_HWND.store(layer.listview.0, std::sync::atomic::Ordering::Relaxed);
+                match LocationHook::install(layer.listview, on_desk_location) {
+                    Ok(h) => self.desk_hook = Some(h),
+                    Err(e) => tracing::warn!("desktop location hook: {e}"),
+                }
                 self.watchers.clear();
                 for dir in bento_win::system::desktop_folders() {
                     match DirWatcher::spawn(
@@ -545,9 +576,32 @@ impl App {
         self.fences.clear();
         self.edges.clear();
         self.layer = None;
+        self.desk_hook = None;
         self.connected = false;
         self.retries = 0;
         self.set_timer(Timer::Retry, 1500);
+    }
+
+    /// Starts (or extends) the fast resync phase of a display transition.
+    fn start_resync(&mut self) {
+        // Icons moved by Explorer while the monitors change are not user
+        // moves: never let them take icons out of their fences.
+        self.kill_timer(Timer::AfterDrag);
+        self.check_user_moves = false;
+        self.resync_until = bento_win::system::tick_ms() + RESYNC_FAST_SPAN;
+        self.resync_step = 0;
+        self.set_timer(Timer::Resync, 30);
+    }
+
+    /// True during a display transition, fast phase or slower checks.
+    fn resyncing(&self) -> bool {
+        bento_win::system::tick_ms() < self.resync_until || self.resync_step < RESYNC_DELAYS.len()
+    }
+
+    /// True when the active monitors differ from the ones in use.
+    fn monitors_changed(&self) -> bool {
+        let now = bento_win::display::monitors();
+        !now.is_empty() && display_key(&now) != display_key(&self.monitors)
     }
 
     /// Reads monitors; switches layout when the configuration changed.
@@ -1423,6 +1477,17 @@ impl App {
             },
             msg::WM_DISPLAYCHANGE | msg::WM_DPICHANGED | msg::WM_DEVICECHANGE => {
                 self.set_timer(Timer::Display, 1500);
+                self.start_resync();
+            }
+            WM_DESK_MOVED => {
+                if m.wparam == 1 {
+                    // The desktop was resized: Explorer is moving icons.
+                    tracing::debug!("desktop list view resized");
+                    self.start_resync();
+                } else if self.resyncing() {
+                    // An icon moved during a transition: look at once.
+                    self.set_timer(Timer::Resync, 30);
+                }
             }
             msg::WM_SETTINGCHANGE => {
                 // SPI_SETDESKWALLPAPER = 0x14, SPI_SETWORKAREA = 0x2F
@@ -1473,19 +1538,21 @@ impl App {
             Timer::Save => self.save_now(),
             Timer::Retry => self.try_attach(),
             Timer::Display => {
-                // Icons moved by Explorer while the monitors change are not
-                // user moves: never let them take icons out of their fences.
-                self.kill_timer(Timer::AfterDrag);
-                self.check_user_moves = false;
                 self.refresh_monitors(false);
                 self.request_wallpaper();
-                self.resync_step = 0;
-                self.set_timer(Timer::Resync, RESYNC_DELAYS[0]);
+                self.start_resync();
             }
             Timer::Resync => {
+                // Targets must use the new monitors (parking area, fence
+                // positions) before the icons are put back.
+                if self.monitors_changed() {
+                    self.refresh_monitors(false);
+                }
                 self.worker.send(Cmd::Snapshot);
-                self.resync_step += 1;
-                if let Some(ms) = RESYNC_DELAYS.get(self.resync_step) {
+                if bento_win::system::tick_ms() < self.resync_until {
+                    self.set_timer(Timer::Resync, RESYNC_FAST_MS);
+                } else if let Some(ms) = RESYNC_DELAYS.get(self.resync_step) {
+                    self.resync_step += 1;
                     self.set_timer(Timer::Resync, *ms);
                 }
             }

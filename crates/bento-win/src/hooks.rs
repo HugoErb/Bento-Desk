@@ -76,6 +76,65 @@ impl Drop for ForegroundHook {
     }
 }
 
+static LOCATION_CB: OnceLock<fn(Hwnd, i32, i32)> = OnceLock::new();
+
+unsafe extern "system" fn location_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    obj: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if let Some(cb) = LOCATION_CB.get() {
+        cb(Hwnd::from_raw(hwnd), obj, child);
+    }
+}
+
+/// Out-of-context hook on `EVENT_OBJECT_LOCATIONCHANGE` for the windows of
+/// one thread of another process (the desktop list view), removed on drop.
+/// The callback gets the window, the object id (`OBJID_WINDOW` = 0 when
+/// the window itself moved or was resized) and the child id. It runs on the
+/// thread that installed the hook, from its message loop.
+#[derive(Debug)]
+pub struct LocationHook(HWINEVENTHOOK);
+
+impl LocationHook {
+    pub fn install(target: Hwnd, cb: fn(Hwnd, i32, i32)) -> Result<LocationHook> {
+        let _ = LOCATION_CB.set(cb);
+        let (pid, tid) = (target.process_id(), target.thread_id());
+        if tid == 0 {
+            return Err(WinError::Other("window without thread".into()));
+        }
+        // SAFETY: out-of-context hook (no module), static callback.
+        let h = unsafe {
+            SetWinEventHook(
+                wm::EVENT_OBJECT_LOCATIONCHANGE,
+                wm::EVENT_OBJECT_LOCATIONCHANGE,
+                None,
+                Some(location_proc),
+                pid,
+                tid,
+                wm::WINEVENT_OUTOFCONTEXT | wm::WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if h.is_invalid() {
+            return Err(WinError::Other("SetWinEventHook failed".into()));
+        }
+        Ok(LocationHook(h))
+    }
+}
+
+impl Drop for LocationHook {
+    fn drop(&mut self) {
+        // SAFETY: handle returned by SetWinEventHook.
+        unsafe {
+            let _ = UnhookWinEvent(self.0);
+        }
+    }
+}
+
 /// Events forwarded by the mouse hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseEvent {
