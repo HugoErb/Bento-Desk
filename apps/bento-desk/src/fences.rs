@@ -2,11 +2,13 @@
 //! interaction (move, resize, roll-up, tabs, scrolling, renaming).
 
 use bento_core::color::{Rgba, Tint};
-use bento_core::display::{geometry_to_px, px_to_geometry};
+use bento_core::display::{ScreenFit, geometry_to_px_fit, px_to_geometry_fit, screen_fits};
 use bento_core::geometry::{Point, Rect, dip_to_px};
 use bento_core::grid::{FrameMetrics, Grid, fence_cell};
 use bento_core::i18n::Msg;
-use bento_core::model::{Fence, FenceId, FenceStyle, Tab, TabContent, TabId, TitleMode};
+use bento_core::model::{
+    Fence, FenceGeometry, FenceId, FenceStyle, Tab, TabContent, TabId, TitleMode,
+};
 use bento_core::settings::OpenTrigger;
 use bento_core::snap::{self, Edges, SnapConfig};
 use bento_render::fence::{
@@ -229,6 +231,27 @@ impl App {
         border_width(&effective_style(self, tab))
     }
 
+    /// Squeezes that keep the fences of the current page inside the work
+    /// areas (see [`screen_fits`]).
+    pub fn screen_fits(&self) -> Vec<ScreenFit> {
+        let geoms: Vec<FenceGeometry> = self
+            .layout()
+            .and_then(|l| l.page())
+            .map(|p| p.fences.iter().map(|f| f.geometry.clone()).collect())
+            .unwrap_or_default();
+        screen_fits(&geoms, &self.monitors)
+    }
+
+    /// Displayed rectangle of a stored fence geometry.
+    pub fn fence_px(&self, g: &FenceGeometry) -> Option<Rect> {
+        geometry_to_px_fit(g, &self.monitors, &self.screen_fits())
+    }
+
+    /// Stored geometry of a displayed fence rectangle.
+    pub fn px_geometry(&self, r: &Rect) -> Option<FenceGeometry> {
+        px_to_geometry_fit(r, &self.monitors, &self.screen_fits())
+    }
+
     /// Recreates the windows of every fence of the current page.
     pub fn rebuild_fences(&mut self) {
         let mut prev: Vec<(FenceId, bool, Option<crate::portals::PortalState>)> = self
@@ -284,7 +307,8 @@ impl App {
     }
 
     fn create_fence_ui(&self, layer: &DesktopLayer, f: &Fence) -> anyhow::Result<FenceUi> {
-        let rect = geometry_to_px(&f.geometry, &self.monitors)
+        let rect = self
+            .fence_px(&f.geometry)
             .unwrap_or(Rect::from_xywh(100, 100, 300, 200));
         let mon = bento_core::display::monitor_for_rect(&self.monitors, &rect)
             .cloned()
@@ -355,7 +379,7 @@ impl App {
         let Some(fence) = self.layout().and_then(|l| l.fence(id)).cloned() else {
             return;
         };
-        let Some(full) = geometry_to_px(&fence.geometry, &self.monitors) else {
+        let Some(full) = self.fence_px(&fence.geometry) else {
             return;
         };
         let mon = bento_core::display::monitor_for_rect(&self.monitors, &full).cloned();
@@ -913,7 +937,7 @@ impl App {
                     // Keep the unrolled height when moving a rolled fence.
                     r = Rect::from_xywh(r.left, r.top, r.width(), f.full_rect.height());
                 }
-                if let Some(g) = px_to_geometry(&r, &self.monitors)
+                if let Some(g) = self.px_geometry(&r)
                     && let Some(fence) = self.layout_mut().and_then(|l| l.fence_mut(id))
                 {
                     fence.geometry = g;
@@ -1121,7 +1145,7 @@ impl App {
                 h,
             )
         });
-        let g = px_to_geometry(&rect, &self.monitors)?;
+        let g = self.px_geometry(&rect)?;
         let members = if portal.is_none() {
             crate::sync::items_in_rect(&self.items, &rect, self.spacing)
                 .into_iter()
@@ -1179,7 +1203,7 @@ impl App {
         let fence = l.pages[page].fences.remove(pos);
         if restore {
             let keys: Vec<String> = fence.all_items().cloned().collect();
-            let rect = geometry_to_px(&fence.geometry, &self.monitors).unwrap_or_default();
+            let rect = self.fence_px(&fence.geometry).unwrap_or_default();
             let work = bento_core::display::monitor_for_rect(&self.monitors, &rect)
                 .map(|m| m.work)
                 .unwrap_or_default();

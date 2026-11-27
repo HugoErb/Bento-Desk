@@ -601,9 +601,13 @@ impl App {
     }
 
     /// Geometry of fence `i` with the height that shows every icon without
-    /// scrolling, `None` when it already has it or cannot be fitted.
+    /// scrolling, `None` when it already has it or cannot be fitted. Only
+    /// the height changes: the stored position, width and monitor stay as
+    /// the user set them, even while the fence is shown moved or squeezed
+    /// into a smaller screen.
     fn fitted_geometry(&self, i: usize) -> Option<bento_core::model::FenceGeometry> {
-        use bento_core::display::{geometry_to_px, monitor_for_rect, px_to_geometry};
+        use bento_core::display::{find_monitor, geometry_to_px_fit, monitor_for_rect};
+        use bento_core::geometry::px_to_dip;
         use bento_core::grid::{FrameMetrics, Grid, fence_cell};
         let ui = self.fences.get(i)?;
         let fence = self.layout()?.fence(ui.id)?;
@@ -618,30 +622,36 @@ impl App {
             .filter(|k| self.items.contains_key(k.as_str()))
             .count()
             .max(1);
-        let full = geometry_to_px(&fence.geometry, &self.monitors)?;
-        let work = monitor_for_rect(&self.monitors, &full)?.work;
+        let fits = self.screen_fits();
+        let full = geometry_to_px_fit(&fence.geometry, &self.monitors, &fits)?;
+        let shown_on = monitor_for_rect(&self.monitors, &full)?;
+        let work = shown_on.work;
+        let fit = fits.iter().find(|f| f.monitor == shown_on.id);
+        let dpi = find_monitor(&self.monitors, &fence.geometry.monitor)?.dpi;
         let m = FrameMetrics::for_dpi(ui.dpi);
         let cell = fence_cell(self.spacing, self.config.layout.icon_spacing);
         let rows = Grid::new(m.body(&full), cell).total_rows(count);
         let wanted = Grid::new(m.body(&full), cell).fit_height(count) + m.title_height + m.padding;
         let max_h = (work.bottom - full.top).max(m.min_height);
+        // Stored geometry for a displayed height `h`.
+        let with_height = |h: i32| {
+            let shown = Rect::from_xywh(full.left, full.top, full.width(), h);
+            let stored = fit.map_or(shown, |f| f.invert(&shown));
+            let mut g = fence.geometry.clone();
+            g.rect.bottom = g.rect.top + px_to_dip(stored.height(), dpi);
+            g
+        };
         // The geometry is stored in DIP: rounding can take a pixel or two
         // off, which would hide the last row. Grow until it is shown.
         let mut h = wanted.clamp(m.min_height, max_h);
-        let mut g = px_to_geometry(
-            &Rect::from_xywh(full.left, full.top, full.width(), h),
-            &self.monitors,
-        )?;
+        let mut g = with_height(h);
         for _ in 0..4 {
-            let back = geometry_to_px(&g, &self.monitors)?;
+            let back = geometry_to_px_fit(&g, &self.monitors, &fits)?;
             if h >= max_h || Grid::new(m.body(&back), cell).visible_rows >= rows {
                 break;
             }
             h += 1;
-            g = px_to_geometry(
-                &Rect::from_xywh(full.left, full.top, full.width(), h),
-                &self.monitors,
-            )?;
+            g = with_height(h);
         }
         (g != fence.geometry).then_some(g)
     }
@@ -699,7 +709,7 @@ impl App {
         let Some((i, r)) = self.column_rect(id, span, count) else {
             return;
         };
-        if let Some(g) = bento_core::display::px_to_geometry(&r, &self.monitors)
+        if let Some(g) = self.px_geometry(&r)
             && let Some(f) = self.layout_mut().and_then(|l| l.fence_mut(id))
         {
             f.geometry = g;

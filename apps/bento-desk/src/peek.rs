@@ -5,7 +5,6 @@
 
 use std::collections::HashSet;
 
-use bento_core::display::geometry_to_px;
 use bento_core::geometry::{Point, Rect};
 use bento_core::grid::FrameMetrics;
 use bento_core::i18n::Msg;
@@ -80,7 +79,7 @@ impl App {
             .unwrap_or_default();
         let mut list = Vec::new();
         for f in fences {
-            let Some(r) = geometry_to_px(&f.geometry, &self.monitors) else {
+            let Some(r) = self.fence_px(&f.geometry) else {
                 continue;
             };
             let dpi = bento_core::display::monitor_for_rect(&self.monitors, &r)

@@ -86,6 +86,12 @@ const RESYNC_FAST_SPAN: u64 = 3000;
 const RESYNC_FAST_MS: u32 = 120;
 /// Slower checks after the fast phase, for late moves.
 const RESYNC_DELAYS: [u32; 3] = [1500, 3000, 6000];
+/// During a display transition Explorer and Bento Desk fight over the icons
+/// (Explorer pulls the parked ones back into view, again and again): every
+/// desktop icon is hidden until no icon had to be moved for this long.
+const TRANSITION_QUIET_MS: u64 = 1200;
+/// Icons are shown again after this long whatever happens.
+const TRANSITION_MAX_MS: u64 = 15_000;
 
 impl Timer {
     fn from(id: usize) -> Option<Timer> {
@@ -258,6 +264,14 @@ pub struct App {
     pub resync_until: u64,
     /// Next entry of [`RESYNC_DELAYS`] after the fast phase.
     pub resync_step: usize,
+    /// Successive readings of monitors without their device paths.
+    pub monitor_retries: u32,
+    /// Desktop icons hidden during a display transition (not quick-hide).
+    pub transition_hidden: bool,
+    /// Tick (ms) when the icons were hidden for the transition.
+    pub transition_since: u64,
+    /// Tick (ms) of the last desktop resize, display change or icon move.
+    pub last_disturb: u64,
     pub first_snapshot: bool,
     pub retries: u32,
     pub listing_token: u64,
@@ -345,6 +359,10 @@ impl App {
             check_user_moves: false,
             resync_until: 0,
             resync_step: RESYNC_DELAYS.len(),
+            monitor_retries: 0,
+            transition_hidden: false,
+            transition_since: 0,
+            last_disturb: 0,
             first_snapshot: true,
             retries: 0,
             listing_token: 0,
@@ -577,6 +595,7 @@ impl App {
         self.edges.clear();
         self.layer = None;
         self.desk_hook = None;
+        self.transition_hidden = false;
         self.connected = false;
         self.retries = 0;
         self.set_timer(Timer::Retry, 1500);
@@ -591,6 +610,36 @@ impl App {
         self.resync_until = bento_win::system::tick_ms() + RESYNC_FAST_SPAN;
         self.resync_step = 0;
         self.set_timer(Timer::Resync, 30);
+    }
+
+    /// Hides every desktop icon until the display transition is over (see
+    /// [`TRANSITION_QUIET_MS`]). Quick-hide keeps its own state.
+    fn hide_for_transition(&mut self) {
+        let now = bento_win::system::tick_ms();
+        self.last_disturb = now;
+        if self.transition_hidden || !self.connected || self.quick_hidden_global {
+            return;
+        }
+        tracing::debug!("display transition: icons hidden");
+        self.transition_hidden = true;
+        self.transition_since = now;
+        self.worker.send(Cmd::SetIconsHidden(true));
+    }
+
+    /// Shows the icons hidden by [`Self::hide_for_transition`].
+    fn show_after_transition(&mut self) {
+        if !self.transition_hidden {
+            return;
+        }
+        self.transition_hidden = false;
+        tracing::debug!("display transition over: icons shown");
+        // Keep watching a little: showing the icons may make Explorer move
+        // some of them again.
+        self.resync_until = bento_win::system::tick_ms() + 1500;
+        self.resync_step = 0;
+        if !self.quick_hidden_global {
+            self.worker.send(Cmd::SetIconsHidden(false));
+        }
     }
 
     /// True during a display transition, fast phase or slower checks.
@@ -609,6 +658,17 @@ impl App {
         let monitors = bento_win::display::monitors();
         if monitors.is_empty() {
             return;
+        }
+        if !bento_core::display::identities_complete(&monitors) && self.monitor_retries < 10 {
+            // Device paths not reported yet: wait instead of taking the
+            // screens for a new configuration.
+            self.monitor_retries += 1;
+            tracing::debug!("monitor identities incomplete, retry {}", self.monitor_retries);
+            self.set_timer(Timer::Display, 500);
+            return;
+        }
+        if bento_core::display::identities_complete(&monitors) {
+            self.monitor_retries = 0;
         }
         let key = display_key(&monitors);
         let changed = key != self.layout_key;
@@ -747,6 +807,7 @@ impl App {
         }
         self.expected = expected;
         if !moves.is_empty() {
+            self.last_disturb = bento_win::system::tick_ms();
             tracing::debug!("moving {} icons", moves.len());
             self.worker.send(Cmd::Move(moves));
         }
@@ -942,6 +1003,14 @@ impl App {
             self.mark_dirty();
         }
         self.relayout();
+        // Icons stayed where Bento Desk put them long enough: Explorer is
+        // done with the display transition.
+        if self.transition_hidden
+            && bento_win::system::tick_ms().saturating_sub(self.last_disturb)
+                >= TRANSITION_QUIET_MS
+        {
+            self.show_after_transition();
+        }
         self.publish_items_if_requested();
     }
 
@@ -1475,7 +1544,12 @@ impl App {
                 HK_PREV_PAGE if self.config.pages.enabled => self.switch_page(-1),
                 _ => {}
             },
-            msg::WM_DISPLAYCHANGE | msg::WM_DPICHANGED | msg::WM_DEVICECHANGE => {
+            msg::WM_DISPLAYCHANGE => {
+                self.set_timer(Timer::Display, 1500);
+                self.hide_for_transition();
+                self.start_resync();
+            }
+            msg::WM_DPICHANGED | msg::WM_DEVICECHANGE => {
                 self.set_timer(Timer::Display, 1500);
                 self.start_resync();
             }
@@ -1483,6 +1557,7 @@ impl App {
                 if m.wparam == 1 {
                     // The desktop was resized: Explorer is moving icons.
                     tracing::debug!("desktop list view resized");
+                    self.hide_for_transition();
                     self.start_resync();
                 } else if self.resyncing() {
                     // An icon moved during a transition: look at once.
@@ -1546,10 +1621,17 @@ impl App {
                 // Targets must use the new monitors (parking area, fence
                 // positions) before the icons are put back.
                 if self.monitors_changed() {
+                    self.hide_for_transition();
                     self.refresh_monitors(false);
                 }
                 self.worker.send(Cmd::Snapshot);
-                if bento_win::system::tick_ms() < self.resync_until {
+                let now = bento_win::system::tick_ms();
+                if self.transition_hidden
+                    && now.saturating_sub(self.transition_since) >= TRANSITION_MAX_MS
+                {
+                    self.show_after_transition();
+                }
+                if now < self.resync_until || self.transition_hidden {
                     self.set_timer(Timer::Resync, RESYNC_FAST_MS);
                 } else if let Some(ms) = RESYNC_DELAYS.get(self.resync_step) {
                     self.resync_step += 1;
@@ -1854,6 +1936,7 @@ impl App {
         if self.quick_hidden {
             self.set_quick_hide(false);
         }
+        self.show_after_transition();
         if let Some(h) = &self.hook {
             h.disable();
         }
