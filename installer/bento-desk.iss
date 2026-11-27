@@ -4,10 +4,10 @@
 ; HKCU Run key (also managed by the app itself).
 ;
 ; Build: cargo build --release, then
-;   ISCC.exe /DAppVersion=0.1.0 installer\bento-desk.iss
+;   ISCC.exe /DAppVersion=0.1.1 installer\bento-desk.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 #ifndef Arch
   #define Arch "x64"

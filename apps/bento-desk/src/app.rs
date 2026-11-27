@@ -23,8 +23,7 @@ use bento_win::desktop::{DesktopLayer, allow_mixed_dpi_hosting};
 use bento_win::dirwatch::{DirWatcher, FsChange};
 use bento_win::gfx::Gfx;
 use bento_win::hooks::{
-    ForegroundHook, HitData, LocationHook, MouseEvent, MouseHookThread, set_hit_data,
-    unpack_point,
+    ForegroundHook, HitData, LocationHook, MouseEvent, MouseHookThread, set_hit_data, unpack_point,
 };
 use bento_win::hotkey::HotkeyRegistration;
 use bento_win::tray::{TrayEvent, TrayIcon};
@@ -663,7 +662,10 @@ impl App {
             // Device paths not reported yet: wait instead of taking the
             // screens for a new configuration.
             self.monitor_retries += 1;
-            tracing::debug!("monitor identities incomplete, retry {}", self.monitor_retries);
+            tracing::debug!(
+                "monitor identities incomplete, retry {}",
+                self.monitor_retries
+            );
             self.set_timer(Timer::Display, 500);
             return;
         }
@@ -1006,8 +1008,7 @@ impl App {
         // Icons stayed where Bento Desk put them long enough: Explorer is
         // done with the display transition.
         if self.transition_hidden
-            && bento_win::system::tick_ms().saturating_sub(self.last_disturb)
-                >= TRANSITION_QUIET_MS
+            && bento_win::system::tick_ms().saturating_sub(self.last_disturb) >= TRANSITION_QUIET_MS
         {
             self.show_after_transition();
         }
