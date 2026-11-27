@@ -67,7 +67,16 @@ pub enum Timer {
     Startup = 10,
     /// Animation frames when the pacer thread is unavailable.
     Frame = 11,
+    /// Fresh icon positions after a display change (see [`RESYNC_DELAYS`]).
+    Resync = 12,
 }
+
+/// Delays between the icon snapshots taken after a display change. Explorer
+/// rearranges the desktop icons by itself a few seconds after the monitors
+/// change (KVM switch, screen unplugged or woken up): without fresh positions
+/// Bento Desk believes its icons are still in their fences and leaves them
+/// on the free desktop.
+const RESYNC_DELAYS: [u32; 4] = [800, 1500, 3000, 6000];
 
 impl Timer {
     fn from(id: usize) -> Option<Timer> {
@@ -83,6 +92,7 @@ impl Timer {
             9 => Timer::Refresh,
             10 => Timer::Startup,
             11 => Timer::Frame,
+            12 => Timer::Resync,
             _ => return None,
         })
     }
@@ -223,6 +233,8 @@ pub struct App {
     pub pending_new: HashMap<String, u64>,
     pub pending_deleted: HashSet<String>,
     pub check_user_moves: bool,
+    /// Next entry of [`RESYNC_DELAYS`] after a display change.
+    pub resync_step: usize,
     pub first_snapshot: bool,
     pub retries: u32,
     pub listing_token: u64,
@@ -307,6 +319,7 @@ impl App {
             pending_new: HashMap::new(),
             pending_deleted: HashSet::new(),
             check_user_moves: false,
+            resync_step: 0,
             first_snapshot: true,
             retries: 0,
             listing_token: 0,
@@ -1460,8 +1473,21 @@ impl App {
             Timer::Save => self.save_now(),
             Timer::Retry => self.try_attach(),
             Timer::Display => {
+                // Icons moved by Explorer while the monitors change are not
+                // user moves: never let them take icons out of their fences.
+                self.kill_timer(Timer::AfterDrag);
+                self.check_user_moves = false;
                 self.refresh_monitors(false);
                 self.request_wallpaper();
+                self.resync_step = 0;
+                self.set_timer(Timer::Resync, RESYNC_DELAYS[0]);
+            }
+            Timer::Resync => {
+                self.worker.send(Cmd::Snapshot);
+                self.resync_step += 1;
+                if let Some(ms) = RESYNC_DELAYS.get(self.resync_step) {
+                    self.set_timer(Timer::Resync, *ms);
+                }
             }
             Timer::AfterDrag => {
                 self.check_user_moves = true;
