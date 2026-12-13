@@ -24,22 +24,6 @@ Bento Desk never loads code into other processes. It has no shell extension and 
 - **Game mode**: everything pauses while a full-screen application or a listed program is in the foreground.
 - Settings window in French and English, with a "restore defaults" button on each page, export and import of everything in one file, debug package.
 
-## What Bento Desk does not do
-
-The rule is simple: no code of Bento Desk ever runs inside another process. Everything uses documented Windows APIs from Bento Desk's own processes.
-
-- No DLL, no shell extension, no `SetWindowsHookEx` other than `WH_MOUSE_LL`, no `VirtualAllocEx`, `WriteProcessMemory` or remote threads, no hooking libraries. The CI fails if any of them appears (`scripts/check-no-injection.sh`).
-- The low-level mouse hook is installed only while the desktop is the foreground window, and removed as soon as another window, such as a game, takes the foreground.
-- Never runs as administrator, no account, no telemetry, no network access.
-
-Consequences:
-
-- There is no Bento Desk entry in the desktop context menu. Settings open from the tray icon or from the menu of a Bento.
-- Right-clicking inside a Bento shows the normal desktop menu. The Bento menu is on its title bar.
-- Scrolling inside a Bento moves by whole rows.
-
-The full technical study, with the reasons and the Microsoft documentation for each choice, is in [docs/architecture.md](docs/architecture.md) (French).
-
 ## Install
 
 Requirements: Windows 10 (tested on 22H2), x64 or ARM64. Windows 11 is supported on a best-effort basis. No administrator rights are needed.
