@@ -74,10 +74,11 @@ fn overlay_rect(image: RectF, overlay: &Image) -> RectF {
     RectF::xywh(image.left, image.bottom - side, side, side)
 }
 
-/// Administrator shield over the bottom-right corner of an image, half
-/// its size, as Explorer draws it.
-fn shield_rect(image: RectF) -> RectF {
-    let side = (image.width() / 2.0).floor();
+/// Administrator shield over the bottom-right corner of an image, at its
+/// own size (never larger than the image): the shell gives it already
+/// scaled and placed as Explorer draws it.
+fn shield_rect(image: RectF, shield: &Image) -> RectF {
+    let side = (shield.width.max(shield.height) as f32).min(image.width());
     RectF::xywh(image.right - side, image.bottom - side, side, side)
 }
 
@@ -112,7 +113,7 @@ pub fn draw_copies(c: &mut Canvas<'_>, copies: &[IconCopy<'_>], m: &CopyMetrics,
             c.image(ov, overlay_rect(image, ov), 1.0);
         }
         if let Some(sh) = &cp.icon.shield {
-            c.image(sh, shield_rect(image), 1.0);
+            c.image(sh, shield_rect(image, sh), 1.0);
         }
         match &cp.icon.label {
             // Drawn by GDI like Explorer: copied pixel for pixel.
@@ -154,11 +155,10 @@ pub fn icon_painted(shot: &Image, at: Point, icon: &IconImage, m: &CopyMetrics) 
         .overlay
         .as_ref()
         .map_or(0, |o| overlay_rect(rect, o).width() as i32);
-    let sh_side = if icon.shield.is_some() {
-        shield_rect(rect).width() as i32
-    } else {
-        0
-    };
+    let sh_side = icon
+        .shield
+        .as_ref()
+        .map_or(0, |s| shield_rect(rect, s).width() as i32);
     let (mut compared, mut wrong) = (0u32, 0u32);
     for y in 0..size {
         for x in 0..size {
@@ -246,8 +246,13 @@ mod tests {
         // Never larger than the icon.
         let r = overlay_rect(RectF::xywh(43.0, 38.0, 16.0, 16.0), &ov32);
         assert_eq!(r, RectF::xywh(43.0, 38.0, 16.0, 16.0));
-        let r = shield_rect(RectF::xywh(43.0, 38.0, 48.0, 48.0));
+        let r = shield_rect(RectF::xywh(43.0, 38.0, 48.0, 48.0), &Image::new(24, 24));
         assert_eq!(r, RectF::xywh(67.0, 62.0, 24.0, 24.0));
+        // The corner given by the shell, whatever its size.
+        let r = shield_rect(RectF::xywh(43.0, 38.0, 96.0, 96.0), &Image::new(48, 48));
+        assert_eq!(r, RectF::xywh(91.0, 86.0, 48.0, 48.0));
+        let r = shield_rect(RectF::xywh(43.0, 38.0, 16.0, 16.0), &Image::new(24, 24));
+        assert_eq!(r, RectF::xywh(43.0, 38.0, 16.0, 16.0));
     }
 
     #[test]

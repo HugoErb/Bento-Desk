@@ -235,11 +235,11 @@ fn overlay_image(overlay: i32, size: i32) -> Option<Image> {
 pub struct DesktopItemImage {
     /// Thumbnail or icon of the system image list, fitted in the icon size.
     pub image: Image,
-    /// Overlay over the bottom-left corner (shortcut arrow...), two thirds
-    /// of the icon size.
+    /// Overlay over the bottom-left corner (shortcut arrow...), at the
+    /// size Explorer draws it (see [`overlay_layout`]).
     pub overlay: Option<Image>,
     /// Shield of a program that runs as administrator, over the
-    /// bottom-right corner, half the icon size.
+    /// bottom-right corner, already scaled to half the icon size.
     pub shield: Option<Image>,
     /// Label drawn like Explorer draws it (see [`icon_label_image`]),
     /// centered under the image.
@@ -272,11 +272,17 @@ pub fn desktop_item_image(
         })
         .or_else(|| item_image(path, size, SIIGBF_ICONONLY))?;
     let overlay = match sys {
-        Some((_, ov)) if ov > 0 => overlay_image(ov, overlay_size(size)),
+        Some((_, ov)) if ov > 0 => {
+            let (source, drawn) = overlay_layout(size);
+            overlay_image(ov, source).and_then(|o| scale_fant(o, drawn))
+        }
         _ => None,
     };
     let shield = has_shield(path)
-        .then(|| shield_image(shield_source_size(size)))
+        .then(|| {
+            let content = sys.and_then(|(index, _)| small_jumbo_icon(index, size));
+            shield_for(size, content)
+        })
         .flatten();
     Some(DesktopItemImage {
         image,
@@ -466,26 +472,133 @@ fn shield_image(size: i32) -> Option<Image> {
     img
 }
 
-/// Size of the overlays (shortcut arrow...) Explorer draws, unscaled, over
-/// a desktop icon of `size` pixels: those of the image list one step below
-/// the icon's, the small one at least (measured: 32 over icons of 32 and
-/// 48 pixels, 48 over icons of 96).
-fn overlay_size(size: i32) -> i32 {
+/// Overlay (shortcut arrow...) Explorer draws over a desktop icon of
+/// `size` pixels: the size of the image list it reads it from, and the
+/// size it draws it at, scaled down with WIC's Fant filter. Measured:
+/// unscaled up to 48 pixels (16 below 32, then 32); above, growing from
+/// 32 to 96 as the icon goes from 48 to 256 pixels, read from the
+/// smallest list that is not smaller.
+fn overlay_layout(size: i32) -> (i32, i32) {
+    let drawn = match size {
+        ..32 => 16,
+        32..=48 => 32,
+        _ => 32 + (size - 48) * 4 / 13,
+    };
+    let source = [16, 32, 48, 256]
+        .into_iter()
+        .find(|&s| s >= drawn)
+        .unwrap_or(256);
+    (source, drawn)
+}
+
+/// Shield Explorer draws over the bottom-right quarter of a desktop icon
+/// of `size` pixels: the size it reads it at, and the size it scales it
+/// to (Fant) before scaling it again to half the icon. It puts the shield
+/// in the image of its list (32, 48 or 256 pixels), then scales that
+/// image to the icon size (measured: exact from 20 to 160 pixels).
+fn shield_layout(size: i32) -> (i32, i32) {
     match size {
-        ..=16 => 16,
-        17..=48 => 32,
-        _ => 48,
+        ..=32 => (16, 16),
+        33..=48 => (32, 24),
+        _ => (256, 128),
     }
 }
 
-/// Size at which Explorer reads the shield it draws over half of a
-/// desktop icon of `size` pixels, scaled down to that half (measured: 16
-/// for icons of 32 pixels, 32 for 48, 256 for 96).
-fn shield_source_size(size: i32) -> i32 {
-    match size {
-        ..=32 => 16,
-        33..=48 => 32,
-        _ => 256,
+/// Size of an icon that has no image as large as `size` pixels, which
+/// Explorer then shows centered at its own size: the jumbo image list
+/// keeps such an icon unscaled in its top-left corner. `None` for icons
+/// of 48 pixels or less (other lists) and for real large icons.
+fn small_jumbo_icon(index: i32, size: i32) -> Option<i32> {
+    if size <= 48 {
+        return None;
+    }
+    let img = system_list_image(index, 256)?;
+    if img.width != 256 || img.height != 256 {
+        return None;
+    }
+    small_icon_extent(&img).filter(|&c| c < size)
+}
+
+/// Size (16, 32 or 48) of an icon drawn in the top-left corner of `img`,
+/// the rest transparent; `None` when it goes further.
+fn small_icon_extent(img: &Image) -> Option<i32> {
+    let w = img.width as usize;
+    let extent = img
+        .pixels
+        .chunks_exact(4)
+        .enumerate()
+        .filter(|(_, p)| p[3] > 0)
+        .map(|(i, _)| (i % w).max(i / w) + 1)
+        .max()?;
+    [16, 32, 48].into_iter().find(|&s| s >= extent as i32)
+}
+
+/// Shield over a desktop icon of `size` pixels, to draw over the
+/// bottom-right corner of the icon at its own size. Its size and place
+/// follow the icon Explorer shows: `content` pixels when it is a smaller
+/// icon shown centered, the shield then sitting in the corner of that
+/// icon (measured), transparent pixels filling the rest of the corner.
+fn shield_for(size: i32, content: Option<i32>) -> Option<Image> {
+    let c = content.filter(|&c| c < size).unwrap_or(size);
+    let (source, in_list) = shield_layout(c);
+    let shield = scale_fant(scale_fant(shield_image(source)?, in_list)?, c / 2)?;
+    if c == size {
+        return Some(shield);
+    }
+    let side = size - shield_offset(size, c);
+    let mut corner = Image::new(side as u32, side as u32);
+    for y in 0..shield.height.min(corner.height) as usize {
+        let from = y * shield.width as usize * 4;
+        let to = y * corner.width as usize * 4;
+        let n = shield.width.min(corner.width) as usize * 4;
+        corner.pixels[to..to + n].copy_from_slice(&shield.pixels[from..from + n]);
+    }
+    Some(corner)
+}
+
+/// Where the shield of an icon of `content` pixels shown centered in a
+/// square of `size` pixels starts, from its top-left corner: the middle
+/// of that icon.
+fn shield_offset(size: i32, content: i32) -> i32 {
+    (size - content) / 2 + content / 2
+}
+
+/// `img` (premultiplied) scaled to `size` pixels square with WIC's Fant
+/// filter, as Explorer scales icons. Unchanged at its own size.
+fn scale_fant(img: Image, size: i32) -> Option<Image> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+        WICBitmapInterpolationModeFant,
+    };
+
+    let size = size.max(1) as u32;
+    if img.width == size && img.height == size {
+        return Some(img);
+    }
+    // SAFETY: in-process WIC factory; COM initialized by the caller. The
+    // bitmap copies the pixels it is given.
+    // https://learn.microsoft.com/windows/win32/api/wincodec/nf-wincodec-iwicimagingfactory-createbitmapfrommemory
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let src = wic
+            .CreateBitmapFromMemory(
+                img.width,
+                img.height,
+                &GUID_WICPixelFormat32bppPBGRA,
+                img.width * 4,
+                &img.pixels,
+            )
+            .ok()?;
+        let scaler = wic.CreateBitmapScaler().ok()?;
+        scaler
+            .Initialize(&src, size, size, WICBitmapInterpolationModeFant)
+            .ok()?;
+        let mut out = Image::new(size, size);
+        scaler
+            .CopyPixels(std::ptr::null(), size * 4, &mut out.pixels)
+            .ok()?;
+        Some(out)
     }
 }
 
@@ -691,19 +804,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overlays_come_from_the_list_one_step_below() {
-        assert_eq!(overlay_size(16), 16);
-        assert_eq!(overlay_size(32), 32);
-        assert_eq!(overlay_size(48), 32);
-        assert_eq!(overlay_size(96), 48);
-        assert_eq!(overlay_size(256), 48);
+    fn overlays_are_scaled_like_explorer_does() {
+        // (icon size, (list read, size drawn)) measured on Explorer.
+        for (size, layout) in [
+            (16, (16, 16)),
+            (24, (16, 16)),
+            (32, (32, 32)),
+            (48, (32, 32)),
+            (52, (48, 33)),
+            (72, (48, 39)),
+            (96, (48, 46)),
+            (100, (48, 48)),
+            (104, (256, 49)),
+            (128, (256, 56)),
+            (200, (256, 78)),
+            (256, (256, 96)),
+        ] {
+            assert_eq!(overlay_layout(size), layout, "icon size {size}");
+        }
     }
 
     #[test]
-    fn shields_are_read_at_a_standard_size() {
-        assert_eq!(shield_source_size(32), 16);
-        assert_eq!(shield_source_size(48), 32);
-        assert_eq!(shield_source_size(96), 256);
-        assert_eq!(shield_source_size(256), 256);
+    fn shields_go_through_the_image_list_size() {
+        assert_eq!(shield_layout(20), (16, 16));
+        assert_eq!(shield_layout(32), (16, 16));
+        assert_eq!(shield_layout(36), (32, 24));
+        assert_eq!(shield_layout(48), (32, 24));
+        assert_eq!(shield_layout(52), (256, 128));
+        assert_eq!(shield_layout(256), (256, 128));
+    }
+
+    #[test]
+    fn small_icons_are_found_in_the_jumbo_corner() {
+        let mut img = Image::new(256, 256);
+        assert_eq!(small_icon_extent(&img), None);
+        img.pixels[(47 * 256 + 10) * 4 + 3] = 255;
+        assert_eq!(small_icon_extent(&img), Some(48));
+        let mut img = Image::new(256, 256);
+        img.pixels[(5 * 256 + 31) * 4 + 3] = 255;
+        assert_eq!(small_icon_extent(&img), Some(32));
+        img.pixels[(200 * 256 + 3) * 4 + 3] = 255;
+        assert_eq!(small_icon_extent(&img), None);
+    }
+
+    #[test]
+    fn shield_of_a_centered_small_icon_sits_in_its_corner() {
+        // Measured: an icon of 48 pixels shown in 96, 64 and 52 has its
+        // shield from (48, 48), (32, 32) and (26, 26).
+        assert_eq!(shield_offset(96, 48), 48);
+        assert_eq!(shield_offset(64, 48), 32);
+        assert_eq!(shield_offset(52, 48), 26);
+        assert_eq!(shield_offset(96, 96), 48);
+    }
+
+    #[test]
+    fn fant_scaling_keeps_a_plain_color() {
+        let com = crate::com::ComApartment::sta();
+        let mut img = Image::new(48, 48);
+        for p in img.pixels.chunks_exact_mut(4) {
+            p.copy_from_slice(&[10, 20, 30, 255]);
+        }
+        let out = scale_fant(img, 46).unwrap();
+        assert_eq!((out.width, out.height), (46, 46));
+        assert!(out.pixels.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
+        drop(com);
     }
 }
