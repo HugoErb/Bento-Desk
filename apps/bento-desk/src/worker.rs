@@ -343,12 +343,14 @@ pub fn list_folder_async(
 /// whose image cannot be read.
 pub type DeskIcons = Vec<(String, Option<bento_render::copies::IconImage>)>;
 
-/// Loads the images of desktop items as Explorer shows them, `size`
-/// pixels, on a new thread. The result is sent on `tx` and `msg` is posted
+/// Loads the images of desktop items (key, displayed name) as Explorer
+/// shows them, `size` pixels, labels `label_width` pixels wide, on a new
+/// thread. The result is sent on `tx` and `msg` is posted
 /// to `notify`.
 pub fn load_desk_icons_async(
-    keys: Vec<String>,
+    items: Vec<(String, String)>,
     size: i32,
+    label_width: i32,
     tx: Sender<DeskIcons>,
     notify: Hwnd,
     msg: u32,
@@ -358,11 +360,11 @@ pub fn load_desk_icons_async(
         .spawn(move || {
             // Icon handlers such as the one of `.url` files need an STA.
             let _com = ComApartment::sta().ok();
-            let icons = keys
+            let icons = items
                 .into_iter()
-                .map(|k| {
-                    let img = bento_win::shell::desktop_item_image(&k, size);
-                    (k, img)
+                .map(|(key, name)| {
+                    let img = bento_win::shell::desktop_item_image(&key, &name, size, label_width);
+                    (key, img)
                 })
                 .collect();
             if tx.send(icons).is_ok() {

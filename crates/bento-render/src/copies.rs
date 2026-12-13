@@ -48,7 +48,7 @@ pub struct CopyMetrics {
 /// Space Explorer leaves above the image of a desktop icon (DIP).
 const IMAGE_TOP: i32 = 5;
 /// Space between the image and its label (DIP).
-const LABEL_GAP: i32 = 2;
+const LABEL_GAP: i32 = 3;
 
 /// Rectangles of the image and of the label (two lines at most) of an
 /// icon placed at `at`.
@@ -114,14 +114,24 @@ pub fn draw_copies(c: &mut Canvas<'_>, copies: &[IconCopy<'_>], m: &CopyMetrics,
         if let Some(sh) = &cp.icon.shield {
             c.image(sh, shield_rect(image), 1.0);
         }
-        let off = RectF::new(
-            label.left + 1.0,
-            label.top + 1.0,
-            label.right + 1.0,
-            label.bottom + 1.0,
-        );
-        c.text(cp.label, off, &shadow);
-        c.text(cp.label, label, &text);
+        match &cp.icon.label {
+            // Drawn by GDI like Explorer: copied pixel for pixel.
+            Some(img) => {
+                let left = (label.left + label.right - img.width as f32) / 2.0;
+                let at = RectF::xywh(left.round(), label.top, img.width as f32, img.height as f32);
+                c.image(img, at, 1.0);
+            }
+            None => {
+                let off = RectF::new(
+                    label.left + 1.0,
+                    label.top + 1.0,
+                    label.right + 1.0,
+                    label.bottom + 1.0,
+                );
+                c.text(cp.label, off, &shadow);
+                c.text(cp.label, label, &text);
+            }
+        }
     }
 }
 
@@ -139,7 +149,7 @@ mod tests {
         let (image, label) = copy_rects(Point::new(43, 33), &m, 16.0);
         assert_eq!(image, RectF::xywh(43.0, 38.0, 48.0, 48.0));
         // Label centered under the image, as wide as the desktop spacing.
-        assert_eq!(label, RectF::new(19.0, 88.0, 115.0, 120.0));
+        assert_eq!(label, RectF::new(19.0, 89.0, 115.0, 121.0));
     }
 
     #[test]

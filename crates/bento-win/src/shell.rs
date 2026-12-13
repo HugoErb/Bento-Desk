@@ -241,11 +241,20 @@ pub struct DesktopItemImage {
     /// Shield of a program that runs as administrator, over the
     /// bottom-right corner, half the icon size.
     pub shield: Option<Image>,
+    /// Label drawn like Explorer draws it (see [`icon_label_image`]),
+    /// centered under the image.
+    pub label: Option<Image>,
 }
 
-/// Images of a desktop item for icons of `size` pixels. Icon handlers may
-/// need a single-threaded apartment: call from an STA thread.
-pub fn desktop_item_image(path: &str, size: i32) -> Option<DesktopItemImage> {
+/// Images of a desktop item for icons of `size` pixels, its label `name`
+/// laid out in `label_width` pixels. Icon handlers may need a
+/// single-threaded apartment: call from an STA thread.
+pub fn desktop_item_image(
+    path: &str,
+    name: &str,
+    size: i32,
+    label_width: i32,
+) -> Option<DesktopItemImage> {
     let sys = system_icon(path);
     // Shortcuts get a generic thumbnail: Explorer shows their icon.
     let lower = path.to_ascii_lowercase();
@@ -260,12 +269,146 @@ pub fn desktop_item_image(path: &str, size: i32) -> Option<DesktopItemImage> {
         Some((_, ov)) if ov > 0 => overlay_image(ov, overlay_size(size)),
         _ => None,
     };
-    let shield = has_shield(path).then(|| shield_image(size / 2)).flatten();
+    // Explorer scales the shield of the overlay size down to half the icon.
+    let shield = has_shield(path)
+        .then(|| shield_image(overlay_size(size)))
+        .flatten();
     Some(DesktopItemImage {
         image,
         overlay,
         shield,
+        label: icon_label_image(name, label_width),
     })
+}
+
+/// Label of a desktop icon drawn like Explorer draws it: GDI text in the
+/// icon title font at the system DPI, white, centered, two lines at most
+/// with an ellipsis, ClearType when the system uses it, over a soft dark
+/// shadow. Premultiplied, `width` pixels wide.
+///
+/// ClearType gives each color channel its own coverage, which a single
+/// alpha channel cannot hold: the text is drawn white on black and each
+/// pixel keeps its colors with the largest coverage as alpha. That is
+/// exact over a dark background and close over a light one.
+pub fn icon_label_image(text: &str, width: i32) -> Option<Image> {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        CreateDIBSection, CreateFontIndirectW, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL,
+        DT_END_ELLIPSIS, DT_NOPREFIX, DT_WORDBREAK, DrawTextW, GdiFlush, GetTextMetricsW, LOGFONTW,
+        SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForSystem, SystemParametersInfoForDpi};
+    use windows::Win32::UI::WindowsAndMessaging::SPI_GETICONTITLELOGFONT;
+
+    if text.is_empty() || width <= 0 {
+        return None;
+    }
+    let mut lf = LOGFONTW::default();
+    // SAFETY: `lf` is a LOGFONTW of the size given; plain DPI query.
+    unsafe {
+        SystemParametersInfoForDpi(
+            SPI_GETICONTITLELOGFONT.0,
+            size_of::<LOGFONTW>() as u32,
+            Some(&mut lf as *mut LOGFONTW as *mut c_void),
+            0,
+            GetDpiForSystem(),
+        )
+    }
+    .ok()?;
+    // SAFETY: GDI objects created here are selected out and deleted before
+    // returning; the DIB bits stay valid while the bitmap lives and are
+    // read after GdiFlush.
+    unsafe {
+        let font = CreateFontIndirectW(&lf);
+        if font.is_invalid() {
+            return None;
+        }
+        let dc = CreateCompatibleDC(None);
+        let old_font = SelectObject(dc, HGDIOBJ(font.0));
+        let mut tm = TEXTMETRICW::default();
+        let _ = GetTextMetricsW(dc, &mut tm);
+        let line = tm.tmHeight.max(1);
+        // Two lines and the shadow below.
+        let height = 2 * line + 2;
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let result = match CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bmp) if !bits.is_null() => {
+                let old_bmp = SelectObject(dc, HGDIOBJ(bmp.0));
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, COLORREF(0x00FF_FFFF));
+                let n = (width as usize) * (height as usize) * 4;
+                let flags =
+                    DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX;
+                // Like Explorer, the lines are centered in a box as wide as
+                // the longest one, itself centered: the rounding of short
+                // lines then matches.
+                let mut calc = RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: 2 * line,
+                };
+                let mut w: Vec<u16> = text.encode_utf16().collect();
+                DrawTextW(dc, &mut w, &mut calc, flags | DT_CALCRECT);
+                let used = calc.right.clamp(1, width);
+                let left = (width - used) / 2;
+                let draw = |dx: i32, dy: i32| -> Vec<u8> {
+                    std::ptr::write_bytes(bits as *mut u8, 0, n);
+                    let mut w: Vec<u16> = text.encode_utf16().collect();
+                    let mut r = RECT {
+                        left: left + dx,
+                        top: dy,
+                        right: left + used + dx,
+                        bottom: 2 * line + dy,
+                    };
+                    DrawTextW(dc, &mut w, &mut r, flags);
+                    let _ = GdiFlush();
+                    std::slice::from_raw_parts(bits as *const u8, n).to_vec()
+                };
+                let shadow = draw(1, 1);
+                let glyphs = draw(0, 0);
+                SelectObject(dc, old_bmp);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                let mut px = vec![0u8; n];
+                for ((o, g), s) in px
+                    .chunks_exact_mut(4)
+                    .zip(glyphs.chunks_exact(4))
+                    .zip(shadow.chunks_exact(4))
+                {
+                    let a_text = g[0].max(g[1]).max(g[2]) as u32;
+                    let a_shadow = s[0].max(s[1]).max(s[2]) as u32 * 3 / 4;
+                    // Text over its black shadow, premultiplied.
+                    let a = a_text + (255 - a_text) * a_shadow / 255;
+                    o[0] = g[0];
+                    o[1] = g[1];
+                    o[2] = g[2];
+                    o[3] = a as u8;
+                }
+                Some(Image {
+                    width: width as u32,
+                    height: height as u32,
+                    pixels: px,
+                })
+            }
+            _ => None,
+        };
+        SelectObject(dc, old_font);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        let _ = DeleteDC(dc);
+        result
+    }
 }
 
 /// True when Explorer draws the administrator shield over the item.

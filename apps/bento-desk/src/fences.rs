@@ -50,8 +50,8 @@ const COLLAPSE_POLL_MS: u32 = 40;
 /// over the real icons, the time Explorer takes to put them in place.
 const HANDOFF_MS: u64 = 250;
 /// Once Explorer has moved the icons, how long the copies still stay: the
-/// time it takes to paint them (two screen refreshes).
-const HANDOFF_PAINT_MS: u64 = 35;
+/// time it takes to paint them (about one screen refresh).
+const HANDOFF_PAINT_MS: u64 = 20;
 
 /// Height animation between the rolled-up and the open rectangle. The top
 /// edge stays in place, the bottom edge moves.

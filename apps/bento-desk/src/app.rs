@@ -203,6 +203,8 @@ fn on_foreground(h: Hwnd) {
 pub struct DeskIcon {
     /// Modification time of the item when it was read.
     pub modified: Option<u64>,
+    /// Name in its label.
+    pub name: String,
     /// `None`: cannot be read.
     pub image: Option<bento_render::copies::IconImage>,
 }
@@ -264,9 +266,10 @@ pub struct App {
     /// Images of the fenced desktop icons at `desk_icons_size`, for the
     /// copies drawn during roll animations.
     pub desk_icons: HashMap<String, DeskIcon>,
-    desk_icons_size: i32,
-    /// Items being read, with the modification time asked for.
-    desk_icons_loading: HashMap<String, Option<u64>>,
+    /// Icon size and label width the images were read for.
+    desk_icons_metrics: (i32, i32),
+    /// Items being read, with the modification time and name asked for.
+    desk_icons_loading: HashMap<String, (Option<u64>, String)>,
     desk_icons_tx: Sender<crate::worker::DeskIcons>,
     desk_icons_rx: Receiver<crate::worker::DeskIcons>,
     /// Font of the desktop icon labels.
@@ -370,7 +373,7 @@ impl App {
             wallpaper_rx,
             icon_cache: HashMap::new(),
             desk_icons: HashMap::new(),
-            desk_icons_size: 0,
+            desk_icons_metrics: (0, 0),
             desk_icons_loading: HashMap::new(),
             desk_icons_tx,
             desk_icons_rx,
@@ -856,35 +859,40 @@ impl App {
     /// Starts loading the images of the fenced desktop icons not loaded yet,
     /// for the copies drawn during roll animations.
     pub fn ensure_desk_icons(&mut self) {
-        if self.desk_icons_size != self.icon_size {
+        let metrics = (self.icon_size, self.spacing.width);
+        if self.desk_icons_metrics != metrics {
             self.desk_icons.clear();
             self.desk_icons_loading.clear();
-            self.desk_icons_size = self.icon_size;
+            self.desk_icons_metrics = metrics;
         }
         let Some(layout) = self.state.layout(&self.layout_key) else {
             return;
         };
-        // Missing, or the file changed since its image was read.
-        let missing: Vec<(String, Option<u64>)> = layout
+        // Missing, or the file or its name changed since it was read.
+        let missing: Vec<(String, (Option<u64>, String))> = layout
             .fenced_items()
             .filter_map(|k| {
-                let modified = self.items.get(k.as_str())?.info.modified;
+                let info = &self.items.get(k.as_str())?.info;
                 let fresh = self
                     .desk_icons
                     .get(k.as_str())
-                    .is_some_and(|d| d.modified == modified);
+                    .is_some_and(|d| d.modified == info.modified && d.name == info.name);
                 (!fresh && !self.desk_icons_loading.contains_key(k.as_str()))
-                    .then(|| (k.clone(), modified))
+                    .then(|| (k.clone(), (info.modified, info.name.clone())))
             })
             .collect();
         if missing.is_empty() {
             return;
         }
-        let keys = missing.iter().map(|(k, _)| k.clone()).collect();
+        let items = missing
+            .iter()
+            .map(|(k, (_, name))| (k.clone(), name.clone()))
+            .collect();
         self.desk_icons_loading.extend(missing);
         crate::worker::load_desk_icons_async(
-            keys,
+            items,
             self.icon_size,
+            self.spacing.width,
             self.desk_icons_tx.clone(),
             self.hwnd(),
             WM_DESK_ICONS,
@@ -1636,8 +1644,15 @@ impl App {
                 for batch in self.desk_icons_rx.try_iter().collect::<Vec<_>>() {
                     for (key, image) in batch {
                         // Dropped when the icon size changed meanwhile.
-                        if let Some(modified) = self.desk_icons_loading.remove(&key) {
-                            self.desk_icons.insert(key, DeskIcon { modified, image });
+                        if let Some((modified, name)) = self.desk_icons_loading.remove(&key) {
+                            self.desk_icons.insert(
+                                key,
+                                DeskIcon {
+                                    modified,
+                                    name,
+                                    image,
+                                },
+                            );
                         }
                     }
                 }
