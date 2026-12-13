@@ -2,7 +2,7 @@
 
 Bento Desk organizes Windows desktop icons into Bentos: translucent boxes on the desktop that hold your real icons. It is free, open-source (MIT) and written in Rust.
 
-It was built as a replacement for Stardock Fences that never loads code into other processes. Fences ships a shell extension (`FencesMenu64.dll`) that Windows loads into every program that opens a file dialog or a context menu, games included. Some anti-cheat systems, such as Riot Vanguard, flag that module, and it can cause stutter. Bento Desk has no shell extension and no DLL at all.
+Bento Desk never loads code into other processes. It has no shell extension and no DLL, so nothing of it runs inside the programs that open a file dialog or a context menu, games included.
 
 ## Features
 
@@ -32,9 +32,9 @@ The rule is simple: no code of Bento Desk ever runs inside another process. Ever
 - The low-level mouse hook is installed only while the desktop is the foreground window, and removed as soon as another window, such as a game, takes the foreground.
 - Never runs as administrator, no account, no telemetry, no network access.
 
-Consequences, compared with Fences:
+Consequences:
 
-- There is no "Configure fences" entry in the desktop context menu. Settings open from the tray icon or from the menu of a Bento.
+- There is no Bento Desk entry in the desktop context menu. Settings open from the tray icon or from the menu of a Bento.
 - Right-clicking inside a Bento shows the normal desktop menu. The Bento menu is on its title bar.
 - Scrolling inside a Bento moves by whole rows.
 
