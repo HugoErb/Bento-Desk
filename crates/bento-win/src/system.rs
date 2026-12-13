@@ -386,6 +386,14 @@ pub fn local_time(unix_secs: u64) -> Option<(u16, u16, u16, u16, u16)> {
     ))
 }
 
+/// DPI of the system, the one the desktop icons follow on every screen
+/// (set at sign-in).
+/// <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getdpiforsystem>
+pub fn system_dpi() -> u32 {
+    // SAFETY: no argument.
+    unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() }.max(96)
+}
+
 /// Font of the desktop icon labels: family and height in pixels at
 /// 96 DPI.
 /// <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-systemparametersinfofordpi>

@@ -85,6 +85,95 @@ impl Hwnd {
         Point::new(-p.x, -p.y)
     }
 
+    /// Pixels of the client `area` (client coordinates) as the window
+    /// paints them now, asked with `PrintWindow`: the window of another
+    /// process too, without what covers it. Top-down BGRA, `None` on
+    /// failure.
+    ///
+    /// Painting for the print can use up a repaint the window was waiting
+    /// for: seen with Explorer's desktop list view right after icons moved,
+    /// the screen then keeps the old picture. Call [`Hwnd::repaint_now`]
+    /// once done.
+    /// <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-printwindow>
+    pub fn print_client(self, area: Rect) -> Option<bento_core::image::Image> {
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, GdiFlush, SelectObject, SetViewportOrgEx,
+        };
+        use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+
+        let (w, h) = (area.width(), area.height());
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let n = (w as usize) * (h as usize) * 4;
+        // SAFETY: the DC and the DIB section created here are selected out
+        // and deleted before returning; the bits stay valid while the
+        // bitmap lives and are read after GdiFlush. The viewport origin
+        // makes the window paint `area` at (0, 0).
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            if dc.is_invalid() {
+                return None;
+            }
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let result = match CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            {
+                Ok(bmp) if !bits.is_null() => {
+                    let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                    let _ = SetViewportOrgEx(dc, -area.left, -area.top, None);
+                    let ok = PrintWindow(self.raw(), dc, PRINT_WINDOW_FLAGS(0)).as_bool();
+                    let _ = GdiFlush();
+                    let px = std::slice::from_raw_parts(bits as *const u8, n).to_vec();
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    ok.then_some(bento_core::image::Image {
+                        width: w as u32,
+                        height: h as u32,
+                        pixels: px,
+                    })
+                }
+                _ => None,
+            };
+            let _ = DeleteDC(dc);
+            result
+        }
+    }
+
+    /// Repaints the client `area` (client coordinates) on screen and waits
+    /// until the window, maybe of another thread, has painted it.
+    /// <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-redrawwindow>
+    pub fn repaint_now(self, area: Rect) {
+        use windows::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
+        let r = RECT {
+            left: area.left,
+            top: area.top,
+            right: area.right,
+            bottom: area.bottom,
+        };
+        // SAFETY: `r` is valid for the call.
+        let _ = unsafe {
+            RedrawWindow(
+                Some(self.raw()),
+                Some(&r),
+                None,
+                RDW_INVALIDATE | RDW_UPDATENOW,
+            )
+        };
+    }
+
     /// Process id owning the window.
     pub fn process_id(self) -> u32 {
         let mut pid = 0u32;

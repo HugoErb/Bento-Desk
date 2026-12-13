@@ -36,6 +36,8 @@ pub enum Cmd {
     RestorePositioning(u32),
     SetIconsHidden(bool),
     Icons(Vec<String>, i32),
+    /// Reads the grid spacing and the icon size again.
+    Metrics,
 }
 
 #[derive(Debug)]
@@ -44,6 +46,11 @@ pub enum Reply {
         spacing: Size,
         icon_size: i32,
         flags: u32,
+    },
+    /// Grid spacing and icon size of the desktop now.
+    Metrics {
+        spacing: Size,
+        icon_size: i32,
     },
     ConnectFailed(String),
     Snapshot(Vec<ItemSnap>),
@@ -269,6 +276,13 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Reply>, notify: Hwnd, msg: u32) {
                     reply(Reply::Error(format!("hide icons: {e}")));
                 }
             }
+            Cmd::Metrics => {
+                if let Some(v) = &st.view
+                    && let (Ok(spacing), Ok(icon_size)) = (v.spacing(), v.icon_size())
+                {
+                    reply(Reply::Metrics { spacing, icon_size });
+                }
+            }
             Cmd::Icons(keys, size) => {
                 let icons = keys
                     .into_iter()
@@ -373,6 +387,67 @@ pub fn load_desk_icons_async(
         });
     if let Err(e) = spawn {
         tracing::error!("cannot start icon thread: {e}");
+    }
+}
+
+/// Last picture of the list view taken by a watch of the real icons: its
+/// token, the screen position of its top-left corner and the pixels.
+pub type PaintedShot = (usize, Point, Image);
+
+/// Watches, on a new thread, until Explorer has painted the real icons
+/// `icons` (image and screen position given to Explorer) in `listview`,
+/// then sends the picture on `shots` and posts `msg` to `notify` with
+/// `token` and 1, or 0 at `timeout` or when the list view cannot be read.
+/// `area` (screen) holds them all.
+///
+/// Reading the list view uses up its pending repaints: until the end, the
+/// screen mostly keeps the picture it had before the icons came back, not
+/// the generic icons Explorer shows while it reads the images it forgot.
+/// The copies drawn over it then look exactly right. At the end the area
+/// is repainted on screen before the message is posted, so the copies can
+/// go at once.
+pub fn wait_icons_painted_async(
+    listview: Hwnd,
+    area: bento_core::geometry::Rect,
+    icons: Vec<(Point, bento_render::copies::IconImage)>,
+    metrics: bento_render::copies::CopyMetrics,
+    timeout: std::time::Duration,
+    shots: Sender<PaintedShot>,
+    (notify, msg, token): (Hwnd, u32, usize),
+) {
+    let spawn = std::thread::Builder::new()
+        .name("icons-painted".into())
+        .spawn(move || {
+            let start = std::time::Instant::now();
+            let origin = listview.client_origin();
+            let client = area.offset(-origin.x, -origin.y);
+            let painted = loop {
+                let Some(shot) = listview.print_client(client) else {
+                    break false;
+                };
+                let done = icons.iter().all(|(pos, icon)| {
+                    let at = Point::new(pos.x - area.left, pos.y - area.top);
+                    bento_render::copies::icon_painted(&shot, at, icon, &metrics)
+                });
+                if done {
+                    let _ = shots.send((token, area.origin(), shot));
+                    break true;
+                }
+                if start.elapsed() >= timeout {
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+            listview.repaint_now(client);
+            tracing::debug!(
+                "icons painted: {painted} after {} ms",
+                start.elapsed().as_millis()
+            );
+            notify.post(msg, token, isize::from(painted));
+        });
+    if let Err(e) = spawn {
+        tracing::error!("cannot start the paint watch thread: {e}");
+        notify.post(msg, token, 0);
     }
 }
 

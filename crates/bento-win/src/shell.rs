@@ -256,22 +256,27 @@ pub fn desktop_item_image(
     label_width: i32,
 ) -> Option<DesktopItemImage> {
     let sys = system_icon(path);
-    // Shortcuts get a generic thumbnail: Explorer shows their icon.
-    let lower = path.to_ascii_lowercase();
-    let shortcut = lower.ends_with(".lnk") || lower.ends_with(".url");
-    let thumbnail = (!shortcut)
+    // Internet shortcuts get a generic thumbnail: Explorer shows their
+    // icon. A shortcut to a folder shows the folder's preview, like the
+    // folder itself.
+    let url = path.to_ascii_lowercase().ends_with(".url");
+    let thumbnail = (!url)
         .then(|| item_image(path, size, SIIGBF_THUMBNAILONLY))
         .flatten();
+    // The system list only at the size of the icon: Explorer scales the
+    // others its own way, as the image factory does.
     let image = thumbnail
-        .or_else(|| sys.and_then(|(index, _)| system_list_image(index, size)))
+        .or_else(|| {
+            sys.and_then(|(index, _)| system_list_image(index, size))
+                .filter(|i| i.width == size as u32 && i.height == size as u32)
+        })
         .or_else(|| item_image(path, size, SIIGBF_ICONONLY))?;
     let overlay = match sys {
         Some((_, ov)) if ov > 0 => overlay_image(ov, overlay_size(size)),
         _ => None,
     };
-    // Explorer scales the shield of the overlay size down to half the icon.
     let shield = has_shield(path)
-        .then(|| shield_image(overlay_size(size)))
+        .then(|| shield_image(shield_source_size(size)))
         .flatten();
     Some(DesktopItemImage {
         image,
@@ -461,9 +466,27 @@ fn shield_image(size: i32) -> Option<Image> {
     img
 }
 
-/// Size of the overlay Explorer draws over a desktop icon of `size` pixels.
+/// Size of the overlays (shortcut arrow...) Explorer draws, unscaled, over
+/// a desktop icon of `size` pixels: those of the image list one step below
+/// the icon's, the small one at least (measured: 32 over icons of 32 and
+/// 48 pixels, 48 over icons of 96).
 fn overlay_size(size: i32) -> i32 {
-    size * 2 / 3
+    match size {
+        ..=16 => 16,
+        17..=48 => 32,
+        _ => 48,
+    }
+}
+
+/// Size at which Explorer reads the shield it draws over half of a
+/// desktop icon of `size` pixels, scaled down to that half (measured: 16
+/// for icons of 32 pixels, 32 for 48, 256 for 96).
+fn shield_source_size(size: i32) -> i32 {
+    match size {
+        ..=32 => 16,
+        33..=48 => 32,
+        _ => 256,
+    }
 }
 
 /// Target path of a `.lnk` shortcut.
@@ -661,4 +684,26 @@ pub fn transfer(paths: Vec<String>, dest: String, copy: bool) -> bool {
             }
         })
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlays_come_from_the_list_one_step_below() {
+        assert_eq!(overlay_size(16), 16);
+        assert_eq!(overlay_size(32), 32);
+        assert_eq!(overlay_size(48), 32);
+        assert_eq!(overlay_size(96), 48);
+        assert_eq!(overlay_size(256), 48);
+    }
+
+    #[test]
+    fn shields_are_read_at_a_standard_size() {
+        assert_eq!(shield_source_size(32), 16);
+        assert_eq!(shield_source_size(48), 32);
+        assert_eq!(shield_source_size(96), 256);
+        assert_eq!(shield_source_size(256), 256);
+    }
 }

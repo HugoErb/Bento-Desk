@@ -67,10 +67,10 @@ pub fn copy_rects(at: Point, m: &CopyMetrics, line_height: f32) -> (RectF, RectF
     (image, label)
 }
 
-/// Overlay (shortcut arrow...) over the bottom-left corner of an image,
-/// two thirds of its size, as Explorer draws it.
-fn overlay_rect(image: RectF) -> RectF {
-    let side = (image.width() * 2.0 / 3.0).floor();
+/// Overlay (shortcut arrow...) in the bottom-left corner of an image, at
+/// its own size (never larger than the image), as Explorer draws it.
+fn overlay_rect(image: RectF, overlay: &Image) -> RectF {
+    let side = (overlay.width.max(overlay.height) as f32).min(image.width());
     RectF::xywh(image.left, image.bottom - side, side, side)
 }
 
@@ -109,7 +109,7 @@ pub fn draw_copies(c: &mut Canvas<'_>, copies: &[IconCopy<'_>], m: &CopyMetrics,
         let (image, label) = copy_rects(cp.at, m, line_height);
         c.image(&cp.icon.image, fit(&cp.icon.image, image), 1.0);
         if let Some(ov) = &cp.icon.overlay {
-            c.image(ov, overlay_rect(image), 1.0);
+            c.image(ov, overlay_rect(image, ov), 1.0);
         }
         if let Some(sh) = &cp.icon.shield {
             c.image(sh, shield_rect(image), 1.0);
@@ -135,6 +135,86 @@ pub fn draw_copies(c: &mut Canvas<'_>, copies: &[IconCopy<'_>], m: &CopyMetrics,
     }
 }
 
+/// Whether Explorer has painted the real icon of `icon`, placed at `at`,
+/// in `shot` (pixels of the desktop list view as it paints them, same
+/// origin as `at`): the opaque pixels of its image are there. A generic
+/// icon shown while Explorer reads the real one, or an empty place, does
+/// not match. The corners where Explorer draws the shortcut arrow and the
+/// shield are left out (it scales them its own way at some sizes); images
+/// Explorer scales (thumbnails) cannot be compared: they count as painted.
+pub fn icon_painted(shot: &Image, at: Point, icon: &IconImage, m: &CopyMetrics) -> bool {
+    let size = m.icon_size.max(1);
+    let img = &icon.image;
+    if img.width != size as u32 || img.height != size as u32 {
+        return true;
+    }
+    let (rect, _) = copy_rects(at, m, 0.0);
+    let (left, top) = (rect.left as i32, rect.top as i32);
+    let ov_side = icon
+        .overlay
+        .as_ref()
+        .map_or(0, |o| overlay_rect(rect, o).width() as i32);
+    let sh_side = if icon.shield.is_some() {
+        shield_rect(rect).width() as i32
+    } else {
+        0
+    };
+    let (mut compared, mut wrong) = (0u32, 0u32);
+    for y in 0..size {
+        for x in 0..size {
+            let in_overlay = x < ov_side && y >= size - ov_side;
+            let in_shield = x >= size - sh_side && y >= size - sh_side;
+            let i = ((y * size + x) * 4) as usize;
+            if in_overlay || in_shield || img.pixels[i + 3] < 255 {
+                continue;
+            }
+            let (sx, sy) = (left + x, top + y);
+            if sx < 0 || sy < 0 || sx >= shot.width as i32 || sy >= shot.height as i32 {
+                return false;
+            }
+            let j = ((sy as u32 * shot.width + sx as u32) * 4) as usize;
+            compared += 1;
+            if (0..3).any(|k| shot.pixels[j + k].abs_diff(img.pixels[i + k]) > 48) {
+                wrong += 1;
+            }
+        }
+    }
+    // A few pixels may differ (rounding of the shell).
+    wrong * 20 <= compared
+}
+
+/// The real icon of an item at `at` as Explorer painted it in `shot`,
+/// premultiplied: its image square with what Explorer draws over it
+/// (shortcut arrow, shield, other overlays). Copied from there, a copy is
+/// exact whatever the icon. `None` outside the shot, or when Explorer
+/// highlights the icon (hovered or selected, its whole cell is filled):
+/// the pixels around the image square are then not transparent.
+pub fn captured_icon(shot: &Image, at: Point, m: &CopyMetrics) -> Option<Image> {
+    let size = m.icon_size.max(1);
+    let (rect, _) = copy_rects(at, m, 0.0);
+    let (left, top) = (rect.left as i32, rect.top as i32);
+    let margin = dip_to_px(3, m.dpi).max(1);
+    let (sw, sh) = (shot.width as i32, shot.height as i32);
+    if left - margin < 0 || top - margin < 0 || left + size + margin > sw || top + size > sh {
+        return None;
+    }
+    let alpha = |x: i32, y: i32| shot.pixels[((y * sw + x) * 4 + 3) as usize];
+    let row_clear = (left - margin..left + size + margin).all(|x| alpha(x, top - margin) == 0);
+    let sides_clear = (top..top + size)
+        .all(|y| alpha(left - margin, y) == 0 && alpha(left + size + margin - 1, y) == 0);
+    if !row_clear || !sides_clear {
+        return None;
+    }
+    let mut out = Image::new(size as u32, size as u32);
+    for y in 0..size {
+        let from = (((top + y) * sw + left) * 4) as usize;
+        let to = (y * size * 4) as usize;
+        let n = (size * 4) as usize;
+        out.pixels[to..to + n].copy_from_slice(&shot.pixels[from..from + n]);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,9 +233,19 @@ mod tests {
     }
 
     #[test]
-    fn overlay_sits_in_the_bottom_left_corner() {
-        let r = overlay_rect(RectF::xywh(43.0, 38.0, 48.0, 48.0));
+    fn overlay_sits_unscaled_in_the_bottom_left_corner() {
+        // As Explorer draws it (measured): 32-pixel overlay over icons of
+        // 48 and 32 pixels, 48-pixel one over icons of 96.
+        let ov32 = Image::new(32, 32);
+        let r = overlay_rect(RectF::xywh(43.0, 38.0, 48.0, 48.0), &ov32);
         assert_eq!(r, RectF::xywh(43.0, 54.0, 32.0, 32.0));
+        let r = overlay_rect(RectF::xywh(43.0, 38.0, 32.0, 32.0), &ov32);
+        assert_eq!(r, RectF::xywh(43.0, 38.0, 32.0, 32.0));
+        let r = overlay_rect(RectF::xywh(43.0, 38.0, 96.0, 96.0), &Image::new(48, 48));
+        assert_eq!(r, RectF::xywh(43.0, 86.0, 48.0, 48.0));
+        // Never larger than the icon.
+        let r = overlay_rect(RectF::xywh(43.0, 38.0, 16.0, 16.0), &ov32);
+        assert_eq!(r, RectF::xywh(43.0, 38.0, 16.0, 16.0));
         let r = shield_rect(RectF::xywh(43.0, 38.0, 48.0, 48.0));
         assert_eq!(r, RectF::xywh(67.0, 62.0, 24.0, 24.0));
     }
@@ -165,5 +255,120 @@ mod tests {
         let wide = Image::new(64, 32);
         let r = fit(&wide, RectF::xywh(0.0, 0.0, 48.0, 48.0));
         assert_eq!(r, RectF::xywh(0.0, 12.0, 48.0, 24.0));
+    }
+
+    fn solid(w: u32, h: u32, bgra: [u8; 4]) -> Image {
+        Image {
+            width: w,
+            height: h,
+            pixels: bgra.repeat((w * h) as usize),
+        }
+    }
+
+    fn icon(image: Image) -> IconImage {
+        IconImage {
+            image,
+            overlay: None,
+            shield: None,
+            label: None,
+        }
+    }
+
+    fn metrics() -> CopyMetrics {
+        CopyMetrics {
+            icon_size: 48,
+            label_width: 96,
+            dpi: 96,
+        }
+    }
+
+    /// `shot` with `img` copied at the image place of an icon at `at`.
+    fn paint(shot: &mut Image, img: &Image, at: Point) {
+        let (r, _) = copy_rects(at, &metrics(), 0.0);
+        for y in 0..img.height {
+            for x in 0..img.width {
+                let s = ((y * img.width + x) * 4) as usize;
+                let d = (((r.top as u32 + y) * shot.width + r.left as u32 + x) * 4) as usize;
+                shot.pixels[d..d + 4].copy_from_slice(&img.pixels[s..s + 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn painted_icon_is_recognized() {
+        let real = icon(solid(48, 48, [30, 120, 220, 255]));
+        let mut shot = solid(200, 200, [0, 0, 0, 0]);
+        let at = Point::new(40, 30);
+        assert!(!icon_painted(&shot, at, &real, &metrics()));
+        paint(&mut shot, &real.image, at);
+        assert!(icon_painted(&shot, at, &real, &metrics()));
+        // Elsewhere: not there.
+        assert!(!icon_painted(
+            &shot,
+            Point::new(100, 100),
+            &real,
+            &metrics()
+        ));
+    }
+
+    #[test]
+    fn generic_icon_is_not_the_real_one() {
+        let real = icon(solid(48, 48, [30, 120, 220, 255]));
+        let mut shot = solid(200, 200, [0, 0, 0, 0]);
+        let at = Point::new(40, 30);
+        paint(&mut shot, &solid(48, 48, [250, 250, 250, 255]), at);
+        assert!(!icon_painted(&shot, at, &real, &metrics()));
+    }
+
+    #[test]
+    fn shortcut_arrow_and_shield_are_handled() {
+        let mut real = icon(solid(48, 48, [30, 120, 220, 255]));
+        real.overlay = Some(solid(32, 32, [255, 255, 255, 255]));
+        real.shield = Some(solid(32, 32, [0, 200, 0, 255]));
+        let mut drawn = real.image.clone();
+        for y in 16..48u32 {
+            for x in 0..32u32 {
+                let i = ((y * 48 + x) * 4) as usize;
+                drawn.pixels[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        // Explorer's scaled shield: other pixels, not compared.
+        for y in 24..48u32 {
+            for x in 24..48u32 {
+                let i = ((y * 48 + x) * 4) as usize;
+                drawn.pixels[i..i + 4].copy_from_slice(&[0, 90, 0, 255]);
+            }
+        }
+        let mut shot = solid(200, 200, [0, 0, 0, 0]);
+        let at = Point::new(40, 30);
+        paint(&mut shot, &drawn, at);
+        assert!(icon_painted(&shot, at, &real, &metrics()));
+        // Explorer draws the arrow its own way at some sizes: its corner
+        // is not compared either.
+        let mut shot = solid(200, 200, [0, 0, 0, 0]);
+        paint(&mut shot, &real.image, at);
+        assert!(icon_painted(&shot, at, &real, &metrics()));
+    }
+
+    #[test]
+    fn painted_icon_is_copied_from_the_list_view() {
+        let real = solid(48, 48, [30, 120, 220, 255]);
+        let mut shot = solid(200, 200, [0, 0, 0, 0]);
+        let at = Point::new(40, 30);
+        paint(&mut shot, &real, at);
+        assert_eq!(captured_icon(&shot, at, &metrics()), Some(real.clone()));
+        // Highlighted (hovered or selected): the whole cell is filled.
+        let mut lit = solid(200, 200, [60, 40, 20, 60]);
+        paint(&mut lit, &real, at);
+        assert_eq!(captured_icon(&lit, at, &metrics()), None);
+        // Too close to the edge of the shot.
+        assert_eq!(captured_icon(&shot, Point::new(170, 30), &metrics()), None);
+    }
+
+    #[test]
+    fn scaled_images_count_as_painted() {
+        let thumb = icon(solid(64, 32, [30, 120, 220, 255]));
+        let shot = solid(200, 200, [0, 0, 0, 0]);
+        assert!(icon_painted(&shot, Point::new(40, 30), &thumb, &metrics()));
     }
 }

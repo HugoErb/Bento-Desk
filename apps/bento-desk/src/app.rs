@@ -55,6 +55,9 @@ pub const WM_FRAME: u32 = msg::WM_APP + 11;
 pub const WM_DESK_MOVED: u32 = msg::WM_APP + 12;
 /// Images of desktop icons are ready (see [`App::ensure_desk_icons`]).
 pub const WM_DESK_ICONS: u32 = msg::WM_APP + 13;
+/// A watch of the real icons ended: `wparam` is its token, `lparam` 1 when
+/// they were seen painted (see [`App::watch_icons_painted`]).
+pub const WM_ICONS_PAINTED: u32 = msg::WM_APP + 14;
 
 /// Timers of the main window. None of them repeats while the app is idle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +275,8 @@ pub struct App {
     desk_icons_loading: HashMap<String, (Option<u64>, String)>,
     desk_icons_tx: Sender<crate::worker::DeskIcons>,
     desk_icons_rx: Receiver<crate::worker::DeskIcons>,
+    pub paint_shots_tx: Sender<crate::worker::PaintedShot>,
+    pub paint_shots_rx: Receiver<crate::worker::PaintedShot>,
     /// Font of the desktop icon labels.
     pub label_font: bento_render::copies::LabelFont,
     pub last_click: Option<Click>,
@@ -320,6 +325,7 @@ impl App {
         let (listing_tx, listing_rx) = mpsc::channel();
         let (wallpaper_tx, wallpaper_rx) = mpsc::channel();
         let (desk_icons_tx, desk_icons_rx) = mpsc::channel();
+        let (paint_shots_tx, paint_shots_rx) = mpsc::channel();
         let (fs_tx, fs_rx) = mpsc::channel();
         let theme = system_theme(&config);
         let mut app = App {
@@ -377,6 +383,8 @@ impl App {
             desk_icons_loading: HashMap::new(),
             desk_icons_tx,
             desk_icons_rx,
+            paint_shots_tx,
+            paint_shots_rx,
             label_font: bento_win::system::icon_title_font()
                 .map(|(family, size)| bento_render::copies::LabelFont { family, size })
                 .unwrap_or_default(),
@@ -1271,6 +1279,18 @@ impl App {
                     }
                 }
                 Reply::Snapshot(items) => self.on_snapshot(items),
+                Reply::Metrics { spacing, icon_size } => {
+                    // Changed in Explorer (View menu, Ctrl + wheel): lay the
+                    // icons out again with the new grid.
+                    if (spacing, icon_size) != (self.spacing, self.icon_size) {
+                        tracing::info!(
+                            "desktop grid changed: spacing {spacing:?}, icon {icon_size}"
+                        );
+                        self.spacing = spacing;
+                        self.icon_size = icon_size;
+                        self.worker.send(Cmd::Snapshot);
+                    }
+                }
                 Reply::Positioning => {}
                 // Icons reached their place, after a roll animation too.
                 Reply::Moved => self.shorten_handoffs(),
@@ -1640,6 +1660,7 @@ impl App {
                 }
             }
             WM_FRAME => self.on_frame(),
+            WM_ICONS_PAINTED => self.on_icons_painted(m.wparam, m.lparam == 1),
             WM_DESK_ICONS => {
                 for batch in self.desk_icons_rx.try_iter().collect::<Vec<_>>() {
                     for (key, image) in batch {

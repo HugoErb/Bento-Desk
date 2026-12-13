@@ -47,11 +47,16 @@ const ROLL_ANIM_MAX_MS: u32 = 2000;
 /// While a fence is temporarily open, how often the pointer is checked.
 const COLLAPSE_POLL_MS: u32 = 40;
 /// After an animation with icon copies, how long the copies stay at most
-/// over the real icons, the time Explorer takes to put them in place.
-const HANDOFF_MS: u64 = 250;
-/// Once Explorer has moved the icons, how long the copies still stay: the
-/// time it takes to paint them (about one screen refresh).
+/// over the real icons, the time Explorer takes to put them in place and
+/// to read their images again when it had forgotten them (it then shows a
+/// generic icon for a moment).
+const HANDOFF_MS: u64 = 400;
+/// When the real icons cannot be watched: how long the copies still stay
+/// once Explorer has moved them, the time it takes to paint them (about
+/// one screen refresh).
 const HANDOFF_PAINT_MS: u64 = 20;
+/// Identifies a watch of the real icons (see [`App::watch_icons_painted`]).
+static PAINT_TOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 /// Height animation between the rolled-up and the open rectangle. The top
 /// edge stays in place, the bottom edge moves.
@@ -116,6 +121,8 @@ pub struct FenceUi {
     copies: bool,
     /// Copies still drawn until then, after the animation.
     handoff: Option<std::time::Instant>,
+    /// Watch of the real icons running for this handoff, 0 when none.
+    paint_token: usize,
     /// When the pointer was first seen outside the temporarily opened
     /// fence (delay before rolling up again).
     left_at: Option<std::time::Instant>,
@@ -376,6 +383,7 @@ impl App {
             anim: None,
             copies: false,
             handoff: None,
+            paint_token: 0,
             left_at: None,
             hovered_frame: false,
             hovered_body: false,
@@ -459,6 +467,7 @@ impl App {
             });
             ui.copies = copies_ready;
             ui.handoff = None;
+            ui.paint_token = 0;
             start_anim = true;
         }
         ui.shown_open = Some(open);
@@ -478,6 +487,11 @@ impl App {
         ui.apply_rect();
         if start_anim {
             self.start_frames();
+            // Explorer tells nobody when its icon size changes: check it
+            // whenever icons are about to show.
+            if open {
+                self.worker.send(crate::worker::Cmd::Metrics);
+            }
         }
     }
 
@@ -501,9 +515,11 @@ impl App {
             };
             if a.done(now) {
                 self.fences[i].anim = None;
-                if self.fences[i].copies {
+                // Unrolled: the copies stay until the real icons are seen.
+                if self.fences[i].copies && self.fences[i].shown_open == Some(true) {
                     self.fences[i].handoff =
                         Some(now + std::time::Duration::from_millis(HANDOFF_MS));
+                    self.watch_icons_painted(i);
                     handing_off = true;
                 }
                 finished = true;
@@ -527,14 +543,102 @@ impl App {
     }
 
     /// Explorer moved icons: copies waiting for the real icons go away once
-    /// it had time to paint them, so the two are not seen together.
+    /// it had time to paint them, so the two are not seen together. Only
+    /// for the fences whose real icons cannot be watched.
     pub fn shorten_handoffs(&mut self) {
         let soon = std::time::Instant::now() + std::time::Duration::from_millis(HANDOFF_PAINT_MS);
-        for f in &mut self.fences {
+        for f in self.fences.iter_mut().filter(|f| f.paint_token == 0) {
             if let Some(until) = f.handoff.as_mut() {
                 *until = (*until).min(soon);
             }
         }
+    }
+
+    /// Watches the list view until Explorer has painted the real icons of
+    /// fence `i` where its copies are. The copies stay until then: moved
+    /// back on screen, an icon whose image Explorer has forgotten (after a
+    /// change of the icon cache, an installation...) is first shown as a
+    /// generic icon.
+    fn watch_icons_painted(&mut self, i: usize) {
+        let Some(listview) = self.layer.map(|l| l.listview) else {
+            return;
+        };
+        let icons: Vec<(Point, bento_render::copies::IconImage)> = self
+            .copy_targets(i)
+            .into_iter()
+            .filter_map(|(key, pos)| Some((pos, self.desk_icon(&key)?.clone())))
+            .collect();
+        if icons.is_empty() {
+            return;
+        }
+        let metrics = self.copy_metrics();
+        let token = PAINT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fences[i].paint_token = token;
+        crate::worker::wait_icons_painted_async(
+            listview,
+            self.fences[i].full_rect,
+            icons,
+            metrics,
+            std::time::Duration::from_millis(HANDOFF_MS),
+            self.paint_shots_tx.clone(),
+            (self.main.hwnd(), crate::app::WM_ICONS_PAINTED, token),
+        );
+    }
+
+    /// The watch `token` ended: the real icons are painted (or the watch
+    /// gave up), the copies go at once: the watch made Explorer paint them
+    /// on screen before telling.
+    pub fn on_icons_painted(&mut self, token: usize, painted: bool) {
+        let Some(i) = self
+            .fences
+            .iter()
+            .position(|f| token != 0 && f.paint_token == token)
+        else {
+            return;
+        };
+        let f = &mut self.fences[i];
+        f.paint_token = 0;
+        let handing_off = f.handoff.take().is_some();
+        if !painted {
+            // An icon or the icon size may have changed since its image was
+            // read: check, and read the images of the fence again.
+            tracing::debug!("real icons of fence {:?} not seen", f.id);
+            self.worker.send(crate::worker::Cmd::Metrics);
+            for (key, _) in self.copy_targets(i) {
+                self.desk_icons.remove(&key);
+            }
+            self.ensure_desk_icons();
+        }
+        if handing_off {
+            self.render_frame(i);
+        }
+        let shots: Vec<crate::worker::PaintedShot> = self.paint_shots_rx.try_iter().collect();
+        if let Some((_, origin, shot)) = shots.into_iter().find(|s| s.0 == token) {
+            self.adopt_painted_icons(i, origin, &shot);
+        }
+    }
+
+    /// Takes the images of the copies of fence `i` from the real icons
+    /// Explorer just painted (`shot`, top-left corner at `origin` on
+    /// screen): the next copies are then exact for every icon, whatever
+    /// image or overlay Explorer chose. Labels keep their own drawing (the
+    /// list view paints text without transparency).
+    fn adopt_painted_icons(&mut self, i: usize, origin: Point, shot: &bento_core::image::Image) {
+        let metrics = self.copy_metrics();
+        let mut taken = 0;
+        for (key, pos) in self.copy_targets(i) {
+            let at = Point::new(pos.x - origin.x, pos.y - origin.y);
+            let Some(image) = bento_render::copies::captured_icon(shot, at, &metrics) else {
+                continue;
+            };
+            if let Some(icon) = self.desk_icons.get_mut(&key).and_then(|d| d.image.as_mut()) {
+                icon.image = image;
+                icon.overlay = None;
+                icon.shield = None;
+                taken += 1;
+            }
+        }
+        tracing::debug!("{taken} icon images taken from the list view");
     }
 
     fn blur_for(&self, i: usize) -> Option<(&bento_core::image::Image, RectF)> {
@@ -712,11 +816,7 @@ impl App {
                 })
             })
             .collect();
-        let copy_metrics = CopyMetrics {
-            icon_size: self.icon_size,
-            label_width: self.spacing.width,
-            dpi: self.fences[i].dpi,
-        };
+        let copy_metrics = self.copy_metrics();
         let label_font = &self.label_font;
         let gfx = &self.gfx;
         let ui = &mut self.fences[i];
@@ -759,6 +859,28 @@ impl App {
         let Some(ui) = self.fences.get(i).filter(|u| u.shows_copies()) else {
             return Vec::new();
         };
+        self.copy_targets(i)
+            .into_iter()
+            .map(|(key, p)| (key, Point::new(p.x - ui.rect.left, p.y - ui.rect.top)))
+            .collect()
+    }
+
+    /// Desktop icon metrics of the copies. The desktop follows the system
+    /// DPI on every screen, not the DPI of the screen of the fence.
+    fn copy_metrics(&self) -> CopyMetrics {
+        CopyMetrics {
+            icon_size: self.icon_size,
+            label_width: self.spacing.width,
+            dpi: bento_win::system::system_dpi(),
+        }
+    }
+
+    /// Icons of the visible rows of the open fence `i`: key and position
+    /// given to Explorer (screen pixels).
+    fn copy_targets(&self, i: usize) -> Vec<(String, Point)> {
+        let Some(ui) = self.fences.get(i) else {
+            return Vec::new();
+        };
         let Some(tab) = self
             .layout()
             .and_then(|l| l.fence(ui.id))
@@ -785,12 +907,7 @@ impl App {
         );
         visible
             .into_iter()
-            .map(|(idx, p)| {
-                (
-                    present[idx].clone(),
-                    Point::new(p.x - ui.rect.left, p.y - ui.rect.top),
-                )
-            })
+            .map(|(idx, p)| (present[idx].clone(), p))
             .collect()
     }
 
