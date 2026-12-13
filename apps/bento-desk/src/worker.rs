@@ -49,6 +49,8 @@ pub enum Reply {
     Snapshot(Vec<ItemSnap>),
     /// Free positioning is active.
     Positioning,
+    /// A `Move` command was applied.
+    Moved,
     Icons(Vec<(String, Option<Image>)>),
     Error(String),
 }
@@ -241,11 +243,10 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Reply>, notify: Hwnd, msg: u32) {
                 Ok(items) => reply(Reply::Snapshot(items)),
                 Err(e) => reply(Reply::Error(format!("snapshot: {e}"))),
             },
-            Cmd::Move(moves) => {
-                if let Err(e) = st.move_items(&moves) {
-                    reply(Reply::Error(format!("move: {e}")));
-                }
-            }
+            Cmd::Move(moves) => match st.move_items(&moves) {
+                Ok(()) => reply(Reply::Moved),
+                Err(e) => reply(Reply::Error(format!("move: {e}"))),
+            },
             Cmd::FreePositioning => {
                 if let Some(v) = &st.view {
                     match v.free_positioning() {
@@ -335,6 +336,41 @@ pub fn list_folder_async(
         });
     if let Err(e) = spawn {
         tracing::error!("cannot start listing thread: {e}");
+    }
+}
+
+/// Images of desktop icons, loaded on a new thread. `None` for an item
+/// whose image cannot be read.
+pub type DeskIcons = Vec<(String, Option<bento_render::copies::IconImage>)>;
+
+/// Loads the images of desktop items as Explorer shows them, `size`
+/// pixels, on a new thread. The result is sent on `tx` and `msg` is posted
+/// to `notify`.
+pub fn load_desk_icons_async(
+    keys: Vec<String>,
+    size: i32,
+    tx: Sender<DeskIcons>,
+    notify: Hwnd,
+    msg: u32,
+) {
+    let spawn = std::thread::Builder::new()
+        .name("desk-icons".into())
+        .spawn(move || {
+            // Icon handlers such as the one of `.url` files need an STA.
+            let _com = ComApartment::sta().ok();
+            let icons = keys
+                .into_iter()
+                .map(|k| {
+                    let img = bento_win::shell::desktop_item_image(&k, size);
+                    (k, img)
+                })
+                .collect();
+            if tx.send(icons).is_ok() {
+                notify.post(msg, 0, 0);
+            }
+        });
+    if let Err(e) = spawn {
+        tracing::error!("cannot start icon thread: {e}");
     }
 }
 

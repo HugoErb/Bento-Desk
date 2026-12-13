@@ -4,13 +4,14 @@
 use bento_core::color::{Rgba, Tint};
 use bento_core::display::{ScreenFit, geometry_to_px_fit, px_to_geometry_fit, screen_fits};
 use bento_core::geometry::{Point, Rect, dip_to_px};
-use bento_core::grid::{FrameMetrics, Grid, fence_cell};
+use bento_core::grid::{FrameMetrics, Grid, fence_cell, icon_offset};
 use bento_core::i18n::Msg;
 use bento_core::model::{
     Fence, FenceGeometry, FenceId, FenceStyle, Tab, TabContent, TabId, TitleMode,
 };
 use bento_core::settings::OpenTrigger;
 use bento_core::snap::{self, Edges, SnapConfig};
+use bento_render::copies::{CopyMetrics, IconCopy, draw_copies};
 use bento_render::fence::{
     BackdropView, FrameHit, FrameLayout, FrameView, PortalHeader, ScrollView, TabView,
     border_width, draw_backdrop, draw_frame,
@@ -45,6 +46,12 @@ const ROLL_ANIM_MIN_MS: u32 = 50;
 const ROLL_ANIM_MAX_MS: u32 = 2000;
 /// While a fence is temporarily open, how often the pointer is checked.
 const COLLAPSE_POLL_MS: u32 = 40;
+/// After an animation with icon copies, how long the copies stay at most
+/// over the real icons, the time Explorer takes to put them in place.
+const HANDOFF_MS: u64 = 250;
+/// Once Explorer has moved the icons, how long the copies still stay: the
+/// time it takes to paint them (two screen refreshes).
+const HANDOFF_PAINT_MS: u64 = 35;
 
 /// Height animation between the rolled-up and the open rectangle. The top
 /// edge stays in place, the bottom edge moves.
@@ -104,6 +111,11 @@ pub struct FenceUi {
     /// animation when a fence appears).
     shown_open: Option<bool>,
     anim: Option<RollAnim>,
+    /// The running animation draws copies of the icons (see
+    /// [`bento_render::copies`]): every image was ready when it started.
+    copies: bool,
+    /// Copies still drawn until then, after the animation.
+    handoff: Option<std::time::Instant>,
     /// When the pointer was first seen outside the temporarily opened
     /// fence (delay before rolling up again).
     left_at: Option<std::time::Instant>,
@@ -123,7 +135,12 @@ pub struct FenceUi {
 
 impl FenceUi {
     pub fn animating(&self) -> bool {
-        self.anim.is_some()
+        self.anim.is_some() || self.handoff.is_some()
+    }
+
+    /// Icon copies are drawn now.
+    fn shows_copies(&self) -> bool {
+        self.copies && self.animating() && !self.hidden && !self.portal
     }
 
     pub fn owns(&self, h: Hwnd) -> bool {
@@ -144,6 +161,7 @@ impl FenceUi {
                 hidden: self.hidden,
                 portal: self.portal,
                 clip_bottom: Some(m.body(&self.rect).bottom),
+                copies: self.copies,
             };
         }
         let open = !self.rolled || self.temp_open;
@@ -159,6 +177,7 @@ impl FenceUi {
             hidden: self.hidden,
             portal: self.portal,
             clip_bottom: None,
+            copies: false,
         }
     }
 
@@ -355,6 +374,8 @@ impl App {
             temp_open: false,
             shown_open: None,
             anim: None,
+            copies: false,
+            handoff: None,
             left_at: None,
             hovered_frame: false,
             hovered_body: false,
@@ -394,6 +415,15 @@ impl App {
                     .count()
             })
             .unwrap_or(0);
+        // Copies need the image of every icon of the tab.
+        let copies_ready = fence.active().is_some_and(|t| {
+            !t.content.is_portal()
+                && t.content
+                    .desktop_items()
+                    .iter()
+                    .filter(|k| self.items.contains_key(k.as_str()))
+                    .all(|k| self.desk_icon(k).is_some())
+        });
         let animate = self.config.rollup.animate;
         let anim_ms = self
             .config
@@ -427,6 +457,8 @@ impl App {
                 start: now,
                 duration_ms: anim_ms,
             });
+            ui.copies = copies_ready;
+            ui.handoff = None;
             start_anim = true;
         }
         ui.shown_open = Some(open);
@@ -453,13 +485,27 @@ impl App {
     /// refresh of the screen while one runs).
     pub fn step_roll_anims(&mut self) {
         let now = std::time::Instant::now();
-        let (mut running, mut finished) = (false, false);
+        let (mut running, mut finished, mut handing_off) = (false, false, false);
         for i in 0..self.fences.len() {
+            if let Some(until) = self.fences[i].handoff {
+                if now >= until {
+                    // The real icons are in place: remove the copies.
+                    self.fences[i].handoff = None;
+                    self.render_frame(i);
+                } else {
+                    handing_off = true;
+                }
+            }
             let Some(a) = self.fences[i].anim else {
                 continue;
             };
             if a.done(now) {
                 self.fences[i].anim = None;
+                if self.fences[i].copies {
+                    self.fences[i].handoff =
+                        Some(now + std::time::Duration::from_millis(HANDOFF_MS));
+                    handing_off = true;
+                }
                 finished = true;
             } else {
                 running = true;
@@ -471,12 +517,23 @@ impl App {
         if running {
             // Icons follow the moving bottom edge.
             self.move_icons();
-        } else {
+        } else if !handing_off {
             self.stop_frames();
         }
         if finished {
             self.update_hit_data();
             self.relayout();
+        }
+    }
+
+    /// Explorer moved icons: copies waiting for the real icons go away once
+    /// it had time to paint them, so the two are not seen together.
+    pub fn shorten_handoffs(&mut self) {
+        let soon = std::time::Instant::now() + std::time::Duration::from_millis(HANDOFF_PAINT_MS);
+        for f in &mut self.fences {
+            if let Some(until) = f.handoff.as_mut() {
+                *until = (*until).min(soon);
+            }
         }
     }
 
@@ -644,6 +701,23 @@ impl App {
         let mouse = ui.mouse;
         let tint = ui.tint;
         let portal_draw = self.portal_draw_data(i, &layout);
+        let copy_at = self.copy_positions(i);
+        let copies: Vec<IconCopy<'_>> = copy_at
+            .iter()
+            .filter_map(|(key, at)| {
+                Some(IconCopy {
+                    icon: self.desk_icons.get(key.as_str())?.image.as_ref()?,
+                    label: &self.items.get(key.as_str())?.info.name,
+                    at: *at,
+                })
+            })
+            .collect();
+        let copy_metrics = CopyMetrics {
+            icon_size: self.icon_size,
+            label_width: self.spacing.width,
+            dpi: self.fences[i].dpi,
+        };
+        let label_font = &self.label_font;
         let gfx = &self.gfx;
         let ui = &mut self.fences[i];
         let (w, h) = (view.width, view.height);
@@ -668,6 +742,7 @@ impl App {
                     pd.draw(c);
                 }
             }
+            draw_copies(c, &copies, &copy_metrics, label_font);
             draw_frame(c, &view, &layout, mouse);
         });
         if res.is_ok()
@@ -675,6 +750,48 @@ impl App {
         {
             tracing::debug!("present frame: {e}");
         }
+    }
+
+    /// Icons drawn as copies in the frame of fence `i` (key and position
+    /// given to Explorer for the real icon, in frame pixels): the visible
+    /// rows of the open fence, the frame cutting them at its bottom edge.
+    fn copy_positions(&self, i: usize) -> Vec<(String, Point)> {
+        let Some(ui) = self.fences.get(i).filter(|u| u.shows_copies()) else {
+            return Vec::new();
+        };
+        let Some(tab) = self
+            .layout()
+            .and_then(|l| l.fence(ui.id))
+            .and_then(Fence::active)
+        else {
+            return Vec::new();
+        };
+        let present: Vec<&String> = tab
+            .content
+            .desktop_items()
+            .iter()
+            .filter(|k| self.items.contains_key(k.as_str()))
+            .collect();
+        let m = FrameMetrics::for_dpi(ui.dpi);
+        let cell = fence_cell(self.spacing, self.config.layout.icon_spacing);
+        let shift = icon_offset(cell, self.spacing, self.icon_size);
+        let (visible, _) = crate::sync::tab_positions(
+            m.body(&ui.full_rect),
+            present.len(),
+            tab.scroll_row,
+            false,
+            cell,
+            shift,
+        );
+        visible
+            .into_iter()
+            .map(|(idx, p)| {
+                (
+                    present[idx].clone(),
+                    Point::new(p.x - ui.rect.left, p.y - ui.rect.top),
+                )
+            })
+            .collect()
     }
 
     fn frame_layout(&self, i: usize) -> Option<FrameLayout> {

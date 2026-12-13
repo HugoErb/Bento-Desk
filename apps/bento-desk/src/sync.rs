@@ -31,6 +31,9 @@ pub struct Placed {
     pub portal: bool,
     /// During a roll animation: icons reaching below this line are parked.
     pub clip_bottom: Option<i32>,
+    /// During a roll animation, Bento Desk draws copies of the icons, cut
+    /// by the moving edge: the real icons stay parked.
+    pub copies: bool,
 }
 
 /// Inputs of a layout pass.
@@ -105,6 +108,26 @@ pub fn covered_homes(inp: &LayoutInput<'_>) -> BTreeMap<String, Point> {
     out
 }
 
+/// Positions given to Explorer for `count` icons of a tab laid out in
+/// `body`: (index in the tab, position) of the visible ones, then the
+/// indexes of the hidden ones. `shift` comes from [`icon_offset`].
+pub fn tab_positions(
+    body: Rect,
+    count: usize,
+    scroll: u32,
+    rolled: bool,
+    cell: Size,
+    shift: Point,
+) -> (Vec<(usize, Point)>, Vec<usize>) {
+    let pl = place(&Grid::new(body, cell), count, scroll, rolled);
+    let visible = pl
+        .visible
+        .into_iter()
+        .map(|(i, slot)| (i, slot.offset(shift.x, shift.y)))
+        .collect();
+    (visible, pl.hidden)
+}
+
 /// Where every fenced (or parked) icon must be. Free icons are absent
 /// unless `park_free` is set.
 pub fn targets(inp: &LayoutInput<'_>) -> BTreeMap<String, Point> {
@@ -136,23 +159,28 @@ pub fn targets(inp: &LayoutInput<'_>) -> BTreeMap<String, Point> {
                 let active = ti == fence.active_tab.min(fence.tabs.len().saturating_sub(1));
                 match placed {
                     Some(p) if active && !p.hidden && !p.portal => {
-                        let grid = Grid::new(p.body, cell);
-                        let pl = place(&grid, present.len(), tab.scroll_row, p.rolled);
-                        for (i, slot) in pl.visible {
-                            let pos = slot.offset(shift.x, shift.y);
+                        let (visible, hidden) = tab_positions(
+                            p.body,
+                            present.len(),
+                            tab.scroll_row,
+                            p.rolled,
+                            cell,
+                            shift,
+                        );
+                        for (i, pos) in visible {
                             // Shown once its image is inside: waiting for the
                             // label too would reveal the last row of a fitted
                             // fence only at the very end of the animation.
                             let cut = p
                                 .clip_bottom
-                                .is_some_and(|c| pos.y + inp.icon_size.max(1) > c);
+                                .is_some_and(|c| p.copies || pos.y + inp.icon_size.max(1) > c);
                             if cut {
                                 park(present[i], &mut out);
                             } else {
                                 out.insert(present[i].clone(), pos);
                             }
                         }
-                        for i in pl.hidden {
+                        for i in hidden {
                             park(present[i], &mut out);
                         }
                     }
@@ -411,6 +439,7 @@ mod tests {
             hidden: false,
             portal: false,
             clip_bottom: None,
+            copies: false,
         }
     }
 
@@ -458,6 +487,45 @@ mod tests {
         assert!(!t.contains_key("free"));
         let m = moves(&t, &items);
         assert_eq!(m.len(), 3);
+    }
+
+    #[test]
+    fn roll_animation_parks_icons_drawn_as_copies() {
+        let l = layout(vec![fence(1, &["a", "b", "c", "d"])]);
+        let items: BTreeMap<_, _> = ["a", "b", "c", "d"]
+            .into_iter()
+            .map(|k| item(k, 0, 0))
+            .collect();
+        // Two rows of two icons; the moving edge is inside the second row.
+        let mut p = placed(1, Rect::from_xywh(100, 100, 160, 200));
+        p.clip_bottom = Some(230);
+        let run = |p: Placed| {
+            let pl = [p];
+            let inp = LayoutInput {
+                layout: &l,
+                placed: &pl,
+                items: &items,
+                desktop_spacing: CELL,
+                spacing_percent: 100,
+                icon_size: 48,
+                virtual_screen: vs(),
+                park_free: false,
+                covered: &BTreeMap::new(),
+            };
+            targets(&inp)
+        };
+        // Real icons: those whose image is inside are shown.
+        let t = run(p);
+        assert_eq!(t["a"], Point::new(116, 100));
+        assert!(t["c"].x >= 1920, "image cut by the edge");
+        // Copies drawn: every real icon waits off screen.
+        p.copies = true;
+        let t = run(p);
+        assert!(t.values().all(|p| p.x >= 1920));
+        // Animation over: the real icons take their place.
+        p.clip_bottom = None;
+        let t = run(p);
+        assert_eq!(t["c"], Point::new(116, 200));
     }
 
     #[test]

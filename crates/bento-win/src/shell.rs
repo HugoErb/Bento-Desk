@@ -12,21 +12,27 @@ use bento_core::image::Image;
 use windows::Win32::Foundation::{HWND, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GetDIBits, GetObjectW, HGDIOBJ,
+    DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
 };
+use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistFile, STGM_READ,
 };
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-    FileOpenDialog, IContextMenu, IFileOpenDialog, IShellItem, IShellItemImageFactory, IShellLinkW,
-    SHCreateItemFromParsingName, SIGDN_FILESYSPATH, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-    ShellLink,
+    FileOpenDialog, GIL_CHECKSHIELD, GIL_SHIELD, IContextMenu, IExtractIconW, IFileOpenDialog,
+    IShellItem, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
+    SHDefExtractIconW, SHFILEINFOW, SHGFI_ICON, SHGFI_OVERLAYINDEX, SHGFI_SYSICONINDEX,
+    SHGSI_ICONLOCATION, SHGetFileInfoW, SHGetImageList, SHGetStockIconInfo, SHIL_EXTRALARGE,
+    SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL, SHSTOCKICONINFO, SIGDN_FILESYSPATH, SIID_SHIELD, SIIGBF,
+    SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+    CreatePopupMenu, DestroyIcon, DestroyMenu, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
 };
-use windows::core::{Interface, PCSTR};
+use windows::core::{Interface, PCSTR, PCWSTR};
 
 use crate::util::{pcwstr, wide};
 use crate::window::Hwnd;
@@ -38,19 +44,9 @@ fn shell_item(path: &str) -> Option<IShellItem> {
     unsafe { SHCreateItemFromParsingName(pcwstr(&w), None) }.ok()
 }
 
-/// Icon of a file, folder or virtual item, `size` pixels square.
-pub fn item_icon(path: &str, size: i32) -> Option<Image> {
-    let item = shell_item(path)?;
-    let factory: IShellItemImageFactory = item.cast().ok()?;
-    // SAFETY: plain values; the returned HBITMAP is ours to delete.
-    // https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellitemimagefactory-getimage
-    let hbm = unsafe {
-        factory.GetImage(
-            SIZE { cx: size, cy: size },
-            SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
-        )
-    }
-    .ok()?;
+/// Pixels of a bitmap as 32-bit top-down BGRA, as stored (no alpha
+/// conversion).
+fn bitmap_bgra(hbm: HBITMAP) -> Option<Image> {
     let mut bm = BITMAP::default();
     // SAFETY: `bm` has the size given.
     let ok = unsafe {
@@ -60,48 +56,54 @@ pub fn item_icon(path: &str, size: i32) -> Option<Image> {
             Some(&mut bm as *mut BITMAP as *mut c_void),
         )
     };
-    let result = (|| {
-        if ok == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
-            return None;
-        }
-        let (w, h) = (bm.bmWidth, bm.bmHeight);
-        let mut bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
+    if ok == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        return None;
+    }
+    let (w, h) = (bm.bmWidth, bm.bmHeight);
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
             ..Default::default()
-        };
-        let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
-        // SAFETY: temporary DC; `px` holds w*h*4 bytes for a 32-bit
-        // top-down request.
-        let lines = unsafe {
-            let dc = CreateCompatibleDC(None);
-            let n = GetDIBits(
-                dc,
-                hbm,
-                0,
-                h as u32,
-                Some(px.as_mut_ptr() as *mut c_void),
-                &mut bmi,
-                DIB_RGB_COLORS,
-            );
-            let _ = DeleteDC(dc);
-            n
-        };
-        if lines == 0 {
-            return None;
-        }
-        let mut img = Image {
-            width: w as u32,
-            height: h as u32,
-            pixels: px,
-        };
+        },
+        ..Default::default()
+    };
+    let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
+    // SAFETY: temporary DC; `px` holds w*h*4 bytes for a 32-bit top-down
+    // request.
+    let lines = unsafe {
+        let dc = CreateCompatibleDC(None);
+        let n = GetDIBits(
+            dc,
+            hbm,
+            0,
+            h as u32,
+            Some(px.as_mut_ptr() as *mut c_void),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteDC(dc);
+        n
+    };
+    (lines != 0).then_some(Image {
+        width: w as u32,
+        height: h as u32,
+        pixels: px,
+    })
+}
+
+/// Image of a shell item from `IShellItemImageFactory`, premultiplied.
+fn item_image(path: &str, size: i32, flags: SIIGBF) -> Option<Image> {
+    let item = shell_item(path)?;
+    let factory: IShellItemImageFactory = item.cast().ok()?;
+    // SAFETY: plain values; the returned HBITMAP is ours to delete.
+    // https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ishellitemimagefactory-getimage
+    let hbm = unsafe { factory.GetImage(SIZE { cx: size, cy: size }, flags) }.ok()?;
+    let result = bitmap_bgra(hbm).map(|mut img| {
         // The factory usually returns premultiplied pixels; if any color
         // exceeds its alpha the data is straight alpha.
         let straight = img
@@ -111,11 +113,214 @@ pub fn item_icon(path: &str, size: i32) -> Option<Image> {
         if straight {
             img.premultiply();
         }
-        Some(img)
-    })();
+        img
+    });
     // SAFETY: bitmap returned by GetImage, owned by us.
     let _ = unsafe { DeleteObject(HGDIOBJ(hbm.0)) };
     result
+}
+
+/// Icon of a file, folder or virtual item, `size` pixels square.
+pub fn item_icon(path: &str, size: i32) -> Option<Image> {
+    item_image(path, size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+}
+
+/// Image of an icon handle, premultiplied. Icons without alpha channel
+/// take their transparency from the mask.
+fn hicon_image(hicon: HICON) -> Option<Image> {
+    let mut ii = ICONINFO::default();
+    // SAFETY: valid icon; the bitmaps of `ii` are ours to delete.
+    // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-geticoninfo
+    unsafe { GetIconInfo(hicon, &mut ii) }.ok()?;
+    let color = (!ii.hbmColor.is_invalid())
+        .then(|| bitmap_bgra(ii.hbmColor))
+        .flatten();
+    let mask = (!ii.hbmMask.is_invalid())
+        .then(|| bitmap_bgra(ii.hbmMask))
+        .flatten();
+    // SAFETY: bitmaps created by GetIconInfo, owned by us.
+    unsafe {
+        if !ii.hbmColor.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(ii.hbmColor.0));
+        }
+        if !ii.hbmMask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0));
+        }
+    }
+    let mut img = color?;
+    if img.pixels.chunks_exact(4).all(|p| p[3] == 0) {
+        let mask = mask.filter(|m| m.width == img.width && m.height >= img.height)?;
+        for (p, m) in img
+            .pixels
+            .chunks_exact_mut(4)
+            .zip(mask.pixels.chunks_exact(4))
+        {
+            p[3] = if m[0] == 0 { 255 } else { 0 };
+        }
+    }
+    img.premultiply();
+    Some(img)
+}
+
+/// System image list showing icons of about `size` pixels.
+fn image_list_for(size: i32) -> u32 {
+    match size {
+        ..=16 => SHIL_SMALL,
+        17..=32 => SHIL_LARGE,
+        33..=48 => SHIL_EXTRALARGE,
+        _ => SHIL_JUMBO,
+    }
+}
+
+/// Index of an item in the system image list (low 24 bits) and overlay
+/// Explorer draws over it (shortcut arrow...): 1-based index, 0 for none.
+fn system_icon(path: &str) -> Option<(i32, i32)> {
+    if path.starts_with("::") {
+        return None;
+    }
+    let w = wide(path);
+    let mut info = SHFILEINFOW::default();
+    // SAFETY: NUL-terminated path, `info` has the size given. SHGFI_ICON
+    // (required by SHGFI_OVERLAYINDEX) returns an icon we destroy.
+    // https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shgetfileinfow
+    let r = unsafe {
+        SHGetFileInfoW(
+            pcwstr(&w),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_SYSICONINDEX | SHGFI_OVERLAYINDEX,
+        )
+    };
+    if !info.hIcon.is_invalid() {
+        // SAFETY: icon returned by SHGetFileInfoW, owned by us.
+        let _ = unsafe { DestroyIcon(info.hIcon) };
+    }
+    (r != 0).then_some((info.iIcon & 0x00FF_FFFF, (info.iIcon >> 24) & 0xFF))
+}
+
+/// Image `index` of the system image list for icons of `size` pixels. It
+/// carries what the shell adds to the icon itself, such as the shield of
+/// a program that runs as administrator.
+fn system_list_image(index: i32, size: i32) -> Option<Image> {
+    // SAFETY: COM is initialized on this thread by the caller; the icon
+    // returned by GetIcon is ours to destroy.
+    // https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shgetimagelist
+    unsafe {
+        let list: IImageList = SHGetImageList(image_list_for(size) as i32).ok()?;
+        let hicon = list.GetIcon(index, ILD_TRANSPARENT.0).ok()?;
+        let img = hicon_image(hicon);
+        let _ = DestroyIcon(hicon);
+        img
+    }
+}
+
+/// Image of an overlay of the system image list for icons of `size` pixels.
+fn overlay_image(overlay: i32, size: i32) -> Option<Image> {
+    // SAFETY: COM is initialized on this thread by the caller; the icon
+    // returned by GetIcon is ours to destroy.
+    // https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shgetimagelist
+    unsafe {
+        let list: IImageList = SHGetImageList(image_list_for(size) as i32).ok()?;
+        let index = list.GetOverlayImage(overlay).ok()?;
+        let hicon = list.GetIcon(index, ILD_TRANSPARENT.0).ok()?;
+        let img = hicon_image(hicon);
+        let _ = DestroyIcon(hicon);
+        img
+    }
+}
+
+/// Images of a desktop item as Explorer shows it, premultiplied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopItemImage {
+    /// Thumbnail or icon of the system image list, fitted in the icon size.
+    pub image: Image,
+    /// Overlay over the bottom-left corner (shortcut arrow...), two thirds
+    /// of the icon size.
+    pub overlay: Option<Image>,
+    /// Shield of a program that runs as administrator, over the
+    /// bottom-right corner, half the icon size.
+    pub shield: Option<Image>,
+}
+
+/// Images of a desktop item for icons of `size` pixels. Icon handlers may
+/// need a single-threaded apartment: call from an STA thread.
+pub fn desktop_item_image(path: &str, size: i32) -> Option<DesktopItemImage> {
+    let sys = system_icon(path);
+    // Shortcuts get a generic thumbnail: Explorer shows their icon.
+    let lower = path.to_ascii_lowercase();
+    let shortcut = lower.ends_with(".lnk") || lower.ends_with(".url");
+    let thumbnail = (!shortcut)
+        .then(|| item_image(path, size, SIIGBF_THUMBNAILONLY))
+        .flatten();
+    let image = thumbnail
+        .or_else(|| sys.and_then(|(index, _)| system_list_image(index, size)))
+        .or_else(|| item_image(path, size, SIIGBF_ICONONLY))?;
+    let overlay = match sys {
+        Some((_, ov)) if ov > 0 => overlay_image(ov, overlay_size(size)),
+        _ => None,
+    };
+    let shield = has_shield(path).then(|| shield_image(size / 2)).flatten();
+    Some(DesktopItemImage {
+        image,
+        overlay,
+        shield,
+    })
+}
+
+/// True when Explorer draws the administrator shield over the item.
+/// <https://learn.microsoft.com/windows/win32/api/shlobj_core/nf-shlobj_core-iextracticonw-geticonlocation>
+fn has_shield(path: &str) -> bool {
+    let Some(item) = shell_item(path) else {
+        return false;
+    };
+    // SAFETY: BHID_SFUIObject asks the item for its IExtractIconW.
+    let Ok(ex) = (unsafe { item.BindToHandler::<_, IExtractIconW>(None, &BHID_SFUIObject) }) else {
+        return false;
+    };
+    let mut file = [0u16; 260];
+    let (mut index, mut flags) = (0i32, 0u32);
+    // SAFETY: the buffer length is passed by the binding; out pointers to
+    // locals.
+    let ok = unsafe { ex.GetIconLocation(GIL_CHECKSHIELD, &mut file, &mut index, &mut flags) };
+    ok.is_ok() && flags & GIL_SHIELD != 0
+}
+
+/// Stock shield icon, `size` pixels.
+fn shield_image(size: i32) -> Option<Image> {
+    let mut info = SHSTOCKICONINFO {
+        cbSize: size_of::<SHSTOCKICONINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` has its size set; SHGSI_ICONLOCATION only fills the
+    // path and index.
+    // https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shgetstockiconinfo
+    unsafe { SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICONLOCATION, &mut info) }.ok()?;
+    let mut hicon = HICON::default();
+    // SAFETY: NUL-terminated path from the shell; the icon is ours to
+    // destroy.
+    // https://learn.microsoft.com/windows/win32/api/shlobj_core/nf-shlobj_core-shdefextracticonw
+    unsafe {
+        SHDefExtractIconW(
+            PCWSTR(info.szPath.as_ptr()),
+            info.iIcon,
+            0,
+            Some(&mut hicon),
+            None,
+            size.max(1) as u32,
+        )
+    }
+    .ok()
+    .ok()?;
+    let img = hicon_image(hicon);
+    // SAFETY: icon created by SHDefExtractIconW.
+    let _ = unsafe { DestroyIcon(hicon) };
+    img
+}
+
+/// Size of the overlay Explorer draws over a desktop icon of `size` pixels.
+fn overlay_size(size: i32) -> i32 {
+    size * 2 / 3
 }
 
 /// Target path of a `.lnk` shortcut.

@@ -53,6 +53,8 @@ pub const WM_FRAME: u32 = msg::WM_APP + 11;
 /// Something moved in the desktop list view (see [`on_desk_location`]).
 /// `wparam` is 1 when the list view window itself moved or was resized.
 pub const WM_DESK_MOVED: u32 = msg::WM_APP + 12;
+/// Images of desktop icons are ready (see [`App::ensure_desk_icons`]).
+pub const WM_DESK_ICONS: u32 = msg::WM_APP + 13;
 
 /// Timers of the main window. None of them repeats while the app is idle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +199,14 @@ fn on_foreground(h: Hwnd) {
     main.post(WM_FOREGROUND, h.0 as usize, 0);
 }
 
+/// Image of a fenced desktop icon (see [`App::ensure_desk_icons`]).
+pub struct DeskIcon {
+    /// Modification time of the item when it was read.
+    pub modified: Option<u64>,
+    /// `None`: cannot be read.
+    pub image: Option<bento_render::copies::IconImage>,
+}
+
 /// Last left click on the desktop, for double-click detection.
 #[derive(Clone, Copy, Debug)]
 pub struct Click {
@@ -251,6 +261,16 @@ pub struct App {
     wallpaper_tx: Sender<Vec<(String, Image)>>,
     wallpaper_rx: Receiver<Vec<(String, Image)>>,
     pub icon_cache: HashMap<String, Image>,
+    /// Images of the fenced desktop icons at `desk_icons_size`, for the
+    /// copies drawn during roll animations.
+    pub desk_icons: HashMap<String, DeskIcon>,
+    desk_icons_size: i32,
+    /// Items being read, with the modification time asked for.
+    desk_icons_loading: HashMap<String, Option<u64>>,
+    desk_icons_tx: Sender<crate::worker::DeskIcons>,
+    desk_icons_rx: Receiver<crate::worker::DeskIcons>,
+    /// Font of the desktop icon labels.
+    pub label_font: bento_render::copies::LabelFont,
     pub last_click: Option<Click>,
     pub msg_taskbar_created: u32,
     pub msg_open_settings: u32,
@@ -296,6 +316,7 @@ impl App {
         let worker = ShellWorker::start(hwnd, WM_WORKER)?;
         let (listing_tx, listing_rx) = mpsc::channel();
         let (wallpaper_tx, wallpaper_rx) = mpsc::channel();
+        let (desk_icons_tx, desk_icons_rx) = mpsc::channel();
         let (fs_tx, fs_rx) = mpsc::channel();
         let theme = system_theme(&config);
         let mut app = App {
@@ -348,6 +369,14 @@ impl App {
             wallpaper_tx,
             wallpaper_rx,
             icon_cache: HashMap::new(),
+            desk_icons: HashMap::new(),
+            desk_icons_size: 0,
+            desk_icons_loading: HashMap::new(),
+            desk_icons_tx,
+            desk_icons_rx,
+            label_font: bento_win::system::icon_title_font()
+                .map(|(family, size)| bento_render::copies::LabelFont { family, size })
+                .unwrap_or_default(),
             last_click: None,
             msg_taskbar_created: window::register_message("TaskbarCreated"),
             msg_open_settings: window::register_message("BentoDesk.OpenSettings"),
@@ -820,7 +849,51 @@ impl App {
             self.worker.send(Cmd::Move(moves));
         }
         self.update_hit_data();
+        self.ensure_desk_icons();
         true
+    }
+
+    /// Starts loading the images of the fenced desktop icons not loaded yet,
+    /// for the copies drawn during roll animations.
+    pub fn ensure_desk_icons(&mut self) {
+        if self.desk_icons_size != self.icon_size {
+            self.desk_icons.clear();
+            self.desk_icons_loading.clear();
+            self.desk_icons_size = self.icon_size;
+        }
+        let Some(layout) = self.state.layout(&self.layout_key) else {
+            return;
+        };
+        // Missing, or the file changed since its image was read.
+        let missing: Vec<(String, Option<u64>)> = layout
+            .fenced_items()
+            .filter_map(|k| {
+                let modified = self.items.get(k.as_str())?.info.modified;
+                let fresh = self
+                    .desk_icons
+                    .get(k.as_str())
+                    .is_some_and(|d| d.modified == modified);
+                (!fresh && !self.desk_icons_loading.contains_key(k.as_str()))
+                    .then(|| (k.clone(), modified))
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let keys = missing.iter().map(|(k, _)| k.clone()).collect();
+        self.desk_icons_loading.extend(missing);
+        crate::worker::load_desk_icons_async(
+            keys,
+            self.icon_size,
+            self.desk_icons_tx.clone(),
+            self.hwnd(),
+            WM_DESK_ICONS,
+        );
+    }
+
+    /// Image of a fenced desktop icon for the copies, once read.
+    pub fn desk_icon(&self, key: &str) -> Option<&bento_render::copies::IconImage> {
+        self.desk_icons.get(key)?.image.as_ref()
     }
 
     /// Geometry given to the mouse hook.
@@ -1191,6 +1264,8 @@ impl App {
                 }
                 Reply::Snapshot(items) => self.on_snapshot(items),
                 Reply::Positioning => {}
+                // Icons reached their place, after a roll animation too.
+                Reply::Moved => self.shorten_handoffs(),
                 Reply::Icons(icons) => {
                     for (k, img) in icons {
                         if let Some(img) = img {
@@ -1557,6 +1632,16 @@ impl App {
                 }
             }
             WM_FRAME => self.on_frame(),
+            WM_DESK_ICONS => {
+                for batch in self.desk_icons_rx.try_iter().collect::<Vec<_>>() {
+                    for (key, image) in batch {
+                        // Dropped when the icon size changed meanwhile.
+                        if let Some(modified) = self.desk_icons_loading.remove(&key) {
+                            self.desk_icons.insert(key, DeskIcon { modified, image });
+                        }
+                    }
+                }
+            }
             WM_WALLPAPER => {
                 for batch in self.wallpaper_rx.try_iter().collect::<Vec<_>>() {
                     for (id, img) in batch {

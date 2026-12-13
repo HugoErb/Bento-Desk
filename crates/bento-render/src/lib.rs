@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod copies;
 pub mod fence;
 pub mod icons;
 pub mod menu;

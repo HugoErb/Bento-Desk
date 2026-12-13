@@ -385,3 +385,28 @@ pub fn local_time(unix_secs: u64) -> Option<(u16, u16, u16, u16, u16)> {
         local.wMinute,
     ))
 }
+
+/// Font of the desktop icon labels: family and height in pixels at
+/// 96 DPI.
+/// <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-systemparametersinfofordpi>
+pub fn icon_title_font() -> Option<(String, f32)> {
+    use windows::Win32::Graphics::Gdi::LOGFONTW;
+    use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
+    use windows::Win32::UI::WindowsAndMessaging::SPI_GETICONTITLELOGFONT;
+    let mut lf = LOGFONTW::default();
+    // SAFETY: `lf` is a LOGFONTW of the size given.
+    unsafe {
+        SystemParametersInfoForDpi(
+            SPI_GETICONTITLELOGFONT.0,
+            size_of::<LOGFONTW>() as u32,
+            Some(&mut lf as *mut LOGFONTW as *mut c_void),
+            0,
+            96,
+        )
+    }
+    .ok()?;
+    let len = lf.lfFaceName.iter().position(|&c| c == 0).unwrap_or(0);
+    let family = String::from_utf16_lossy(&lf.lfFaceName[..len]);
+    let height = lf.lfHeight.unsigned_abs() as f32;
+    (!family.is_empty() && height > 0.0).then_some((family, height))
+}
