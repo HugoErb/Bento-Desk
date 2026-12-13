@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use bento_core::geometry::{Point, Rect, Size};
-use bento_core::grid::{Grid, fence_cell, icon_offset, park_slot, place};
+use bento_core::grid::{Grid, fence_cell, icon_offset, is_parked, park_slot, place};
 use bento_core::items::ItemInfo;
 use bento_core::model::{FenceId, Layout};
 use bento_core::rules::{Rule, first_match};
@@ -45,6 +45,64 @@ pub struct LayoutInput<'a> {
     pub virtual_screen: Rect,
     /// Park free icons too (quick-hide without "keep free icons").
     pub park_free: bool,
+    /// Home position of the free icons hidden under a fence (see
+    /// [`covered_homes`]).
+    pub covered: &'a BTreeMap<String, Point>,
+}
+
+/// Area drawn by a desktop icon whose image starts at `pos`: the image,
+/// with its label centered below and as wide as the desktop spacing.
+fn icon_area(pos: Point, desktop_spacing: Size, icon_size: i32) -> Rect {
+    let icon = icon_size.clamp(1, desktop_spacing.width.max(1));
+    let left = pos.x + icon / 2 - desktop_spacing.width / 2;
+    Rect::from_xywh(
+        left + 2,
+        pos.y,
+        (desktop_spacing.width - 4).max(1),
+        (desktop_spacing.height * 4 / 5).max(1),
+    )
+}
+
+/// True when a free icon at `pos` would be drawn over a shown fence. The
+/// fences sit under the desktop icons: such an icon is hidden instead, as
+/// if the fence were in front of it.
+fn under_fence(inp: &LayoutInput<'_>, pos: Point) -> bool {
+    let area = icon_area(pos, inp.desktop_spacing, inp.icon_size);
+    inp.placed
+        .iter()
+        .any(|p| !p.hidden && p.rect.intersects(&area))
+}
+
+/// Free icons hidden under a shown fence, with the position they go back
+/// to once uncovered. Icons already covered keep their home position;
+/// icons parked for another reason are left alone. During a quick-hide
+/// that parks free icons, the covered set does not change.
+pub fn covered_homes(inp: &LayoutInput<'_>) -> BTreeMap<String, Point> {
+    if inp.park_free {
+        return inp.covered.clone();
+    }
+    let fenced: HashSet<&str> = inp.layout.fenced_items().map(String::as_str).collect();
+    let mut out = BTreeMap::new();
+    for (key, home) in inp.covered {
+        // Not listed right now (Explorer refresh): keep its home.
+        if !inp.items.contains_key(key) && !fenced.contains(key.as_str()) {
+            out.insert(key.clone(), *home);
+        }
+    }
+    for (key, it) in inp.items {
+        if fenced.contains(key.as_str()) {
+            continue;
+        }
+        let home = match inp.covered.get(key) {
+            Some(h) => *h,
+            None if is_parked(&inp.virtual_screen, it.pos) => continue,
+            None => it.pos,
+        };
+        if under_fence(inp, home) {
+            out.insert(key.clone(), home);
+        }
+    }
+    out
 }
 
 /// Where every fenced (or parked) icon must be. Free icons are absent
@@ -107,11 +165,21 @@ pub fn targets(inp: &LayoutInput<'_>) -> BTreeMap<String, Point> {
             }
         }
     }
-    if inp.park_free {
-        for key in inp.items.keys() {
-            if !seen.contains(key.as_str()) {
+    for (key, it) in inp.items {
+        if seen.contains(key.as_str()) {
+            continue;
+        }
+        if inp.park_free {
+            park(key, &mut out);
+        } else if let Some(home) = inp.covered.get(key) {
+            // Back home once no fence covers it any more.
+            if under_fence(inp, *home) {
                 park(key, &mut out);
+            } else {
+                out.insert(key.clone(), *home);
             }
+        } else if !is_parked(&inp.virtual_screen, it.pos) && under_fence(inp, it.pos) {
+            park(key, &mut out);
         }
     }
     out
@@ -381,6 +449,7 @@ mod tests {
             icon_size: CELL.width,
             virtual_screen: vs(),
             park_free: false,
+            covered: &BTreeMap::new(),
         };
         let t = targets(&inp);
         assert_eq!(t["a"], Point::new(100, 100));
@@ -406,6 +475,7 @@ mod tests {
             icon_size: 48,
             virtual_screen: vs(),
             park_free: false,
+            covered: &BTreeMap::new(),
         };
         let t = targets(&inp);
         // 3 cells of 115 px in 400 px: 27 px of slack each side, then the
@@ -445,10 +515,95 @@ mod tests {
             icon_size: CELL.width,
             virtual_screen: vs(),
             park_free: true,
+            covered: &BTreeMap::new(),
         };
         let t = targets(&inp);
         assert!(t.values().all(|p| p.x >= 1920));
         assert_eq!(t.len(), 3);
+    }
+
+    #[test]
+    fn free_icons_under_a_shown_fence_are_hidden_then_restored() {
+        let l = layout(vec![fence(1, &["a"])]);
+        let items: BTreeMap<_, _> = [
+            item("a", 0, 0),
+            item("under", 150, 200),
+            item("edge", 395, 200),
+            item("away", 900, 600),
+            item("other_park", 2500, 0),
+        ]
+        .into_iter()
+        .collect();
+        let open = placed(1, Rect::from_xywh(100, 100, 300, 300));
+        let none = BTreeMap::new();
+        fn inp<'a>(
+            l: &'a Layout,
+            items: &'a BTreeMap<String, DeskItem>,
+            pl: &'a [Placed],
+            covered: &'a BTreeMap<String, Point>,
+        ) -> LayoutInput<'a> {
+            LayoutInput {
+                layout: l,
+                placed: pl,
+                items,
+                desktop_spacing: CELL,
+                spacing_percent: 100,
+                icon_size: 48,
+                virtual_screen: vs(),
+                park_free: false,
+                covered,
+            }
+        }
+        let inp = |pl, covered| inp(&l, &items, pl, covered);
+        // Open: icons drawn over the fence are parked, their home kept.
+        let pl = [open];
+        let t = targets(&inp(&pl, &none));
+        assert!(t["under"].x >= 1920);
+        assert!(t["edge"].x >= 1920, "label overlapping the edge");
+        assert!(!t.contains_key("away"));
+        assert!(!t.contains_key("other_park"));
+        let covered = covered_homes(&inp(&pl, &none));
+        assert_eq!(covered.len(), 2);
+        assert_eq!(covered["under"], Point::new(150, 200));
+        // Still open, icons now parked: they stay hidden, same home.
+        let mut parked = items.clone();
+        for (k, p) in &t {
+            parked.get_mut(k).unwrap().pos = *p;
+        }
+        let again = LayoutInput {
+            items: &parked,
+            ..inp(&pl, &covered)
+        };
+        assert!(targets(&again)["under"].x >= 1920);
+        assert_eq!(covered_homes(&again), covered);
+        // Rolled up to its title: they go back home.
+        let mut rolled = open;
+        rolled.rect = Rect::from_xywh(100, 100, 300, 30);
+        rolled.body = Rect::default();
+        rolled.rolled = true;
+        let pl = [rolled];
+        let back = LayoutInput {
+            items: &parked,
+            ..inp(&pl, &covered)
+        };
+        let t = targets(&back);
+        assert_eq!(t["under"], Point::new(150, 200));
+        assert_eq!(t["edge"], Point::new(395, 200));
+        assert!(covered_homes(&back).is_empty());
+        // Quick-hide parking free icons: the covered set does not change.
+        let hide = LayoutInput {
+            park_free: true,
+            ..inp(&pl, &covered)
+        };
+        assert_eq!(covered_homes(&hide), covered);
+        // An icon that joined a fence is no longer covered.
+        let l2 = layout(vec![fence(1, &["a", "under"])]);
+        let pl = [open];
+        let joined = LayoutInput {
+            layout: &l2,
+            ..inp(&pl, &covered)
+        };
+        assert!(!covered_homes(&joined).contains_key("under"));
     }
 
     #[test]

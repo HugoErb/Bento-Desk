@@ -383,6 +383,9 @@ pub struct DesktopState {
     /// Positions of free icons hidden by quick-hide, to put them back after
     /// a crash.
     pub parked_free_icons: BTreeMap<ItemKey, Point>,
+    /// Home positions of free icons hidden because a fence is shown over
+    /// them, to put them back when uncovered or after a crash.
+    pub covered_free_icons: BTreeMap<ItemKey, Point>,
     /// Key of the layout shown by the resident app. It can differ from the
     /// key of the connected monitors when automatic restore is off.
     pub current_layout: String,

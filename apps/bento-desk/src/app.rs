@@ -794,8 +794,14 @@ impl App {
             icon_size: self.icon_size,
             virtual_screen: self.virtual_screen(),
             park_free: self.quick_hidden && !self.config.quick_hide.keep_free_icons,
+            covered: &self.state.covered_free_icons,
         };
         let targets = sync::targets(&inp);
+        let covered = sync::covered_homes(&inp);
+        if covered != self.state.covered_free_icons {
+            self.state.covered_free_icons = covered;
+            self.mark_dirty();
+        }
         let moves = sync::moves(&targets, &self.items);
         // Free icons are expected where they are.
         let mut expected = targets.clone();
@@ -961,6 +967,9 @@ impl App {
                         }
                     }
                 }
+                for k in &gone {
+                    changed |= self.state.covered_free_icons.remove(k).is_some();
+                }
             }
         }
 
@@ -976,6 +985,10 @@ impl App {
                 // Nobody drops an icon in the parking area beyond the right
                 // edge of the screens: Explorer moved it there, not the user.
                 if bento_core::grid::is_parked(&vs, pos) {
+                    continue;
+                }
+                // Hidden under a fence: the user cannot have dragged it.
+                if self.state.covered_free_icons.contains_key(&key) {
                     continue;
                 }
                 let allowed = self
@@ -1069,6 +1082,23 @@ impl App {
         }
     }
 
+    /// Puts the free icons hidden under fences back home (exit).
+    fn uncover_free_icons(&mut self) {
+        let covered = std::mem::take(&mut self.state.covered_free_icons);
+        let moves: Vec<(String, Point)> = covered
+            .into_iter()
+            .filter(|(k, _)| self.items.contains_key(k) && !self.is_fenced(k))
+            .collect();
+        for (k, p) in &moves {
+            if let Some(it) = self.items.get_mut(k) {
+                it.pos = *p;
+            }
+        }
+        if !moves.is_empty() {
+            self.worker.send(Cmd::Move(moves));
+        }
+    }
+
     /// Puts every icon that is outside the visible screen back in view
     /// (menu "Recover all icons").
     pub fn recover_all_icons(&mut self) {
@@ -1102,6 +1132,7 @@ impl App {
         }
         let moves: Vec<(String, Point)> = lost.into_iter().zip(slots).collect();
         self.state.parked_free_icons.clear();
+        self.state.covered_free_icons.clear();
         self.quick_hidden = false;
         if !moves.is_empty() {
             self.worker.send(Cmd::Move(moves));
@@ -1295,10 +1326,13 @@ impl App {
                     .iter()
                     .flat_map(|l| l.fenced_items().cloned())
                     .collect();
+                // Icons covered by a fence are already parked and keep
+                // their own home position.
+                let covered = &self.state.covered_free_icons;
                 self.state.parked_free_icons = self
                     .items
                     .iter()
-                    .filter(|(k, _)| !fenced.contains(*k))
+                    .filter(|(k, _)| !fenced.contains(*k) && !covered.contains_key(*k))
                     .map(|(k, it)| (k.clone(), it.pos))
                     .collect();
                 self.mark_dirty();
@@ -1938,6 +1972,7 @@ impl App {
             self.set_quick_hide(false);
         }
         self.show_after_transition();
+        self.uncover_free_icons();
         if let Some(h) = &self.hook {
             h.disable();
         }
