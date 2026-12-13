@@ -34,6 +34,9 @@ pub struct Placed {
     /// During a roll animation, Bento Desk draws copies of the icons, cut
     /// by the moving edge: the real icons stay parked.
     pub copies: bool,
+    /// Free icons touching this rectangle are hidden: the displayed one,
+    /// or the open one while copies of them are drawn (see [`free_under`]).
+    pub cover: Rect,
 }
 
 /// Inputs of a layout pass.
@@ -55,7 +58,7 @@ pub struct LayoutInput<'a> {
 
 /// Area drawn by a desktop icon whose image starts at `pos`: the image,
 /// with its label centered below and as wide as the desktop spacing.
-fn icon_area(pos: Point, desktop_spacing: Size, icon_size: i32) -> Rect {
+pub fn icon_area(pos: Point, desktop_spacing: Size, icon_size: i32) -> Rect {
     let icon = icon_size.clamp(1, desktop_spacing.width.max(1));
     let left = pos.x + icon / 2 - desktop_spacing.width / 2;
     Rect::from_xywh(
@@ -73,7 +76,39 @@ fn under_fence(inp: &LayoutInput<'_>, pos: Point) -> bool {
     let area = icon_area(pos, inp.desktop_spacing, inp.icon_size);
     inp.placed
         .iter()
-        .any(|p| !p.hidden && p.rect.intersects(&area))
+        .any(|p| !p.hidden && p.cover.intersects(&area))
+}
+
+/// Free icons that a fence hides when open (`full`) and shows when rolled
+/// up (`rolled`): key and home position of those lying wholly inside the
+/// open fence, below its title, and not under another fence. While the
+/// fence rolls, copies of them are cut by its moving edge.
+pub fn free_under(
+    inp: &LayoutInput<'_>,
+    id: FenceId,
+    full: Rect,
+    rolled: Rect,
+) -> Vec<(String, Point)> {
+    let fenced: HashSet<&str> = inp.layout.fenced_items().map(String::as_str).collect();
+    let others = |area: &Rect| {
+        inp.placed
+            .iter()
+            .any(|p| p.id != id && !p.hidden && p.cover.intersects(area))
+    };
+    inp.items
+        .iter()
+        .filter(|(key, _)| !fenced.contains(key.as_str()))
+        .filter_map(|(key, it)| {
+            let home = match inp.covered.get(key) {
+                Some(h) => *h,
+                None if is_parked(&inp.virtual_screen, it.pos) => return None,
+                None => it.pos,
+            };
+            let area = icon_area(home, inp.desktop_spacing, inp.icon_size);
+            (full.contains_rect(&area) && !rolled.intersects(&area) && !others(&area))
+                .then(|| (key.clone(), home))
+        })
+        .collect()
 }
 
 /// Free icons hidden under a shown fence, with the position they go back
@@ -440,6 +475,7 @@ mod tests {
             portal: false,
             clip_bottom: None,
             copies: false,
+            cover: body,
         }
     }
 
@@ -647,6 +683,7 @@ mod tests {
         // Rolled up to its title: they go back home.
         let mut rolled = open;
         rolled.rect = Rect::from_xywh(100, 100, 300, 30);
+        rolled.cover = rolled.rect;
         rolled.body = Rect::default();
         rolled.rolled = true;
         let pl = [rolled];
@@ -672,6 +709,55 @@ mod tests {
             ..inp(&pl, &covered)
         };
         assert!(!covered_homes(&joined).contains_key("under"));
+    }
+
+    #[test]
+    fn free_icons_under_an_open_fence_are_found() {
+        let l = layout(vec![fence(1, &["a"]), fence(2, &[])]);
+        let items: BTreeMap<_, _> = [
+            item("a", 150, 150),
+            item("inside", 150, 200),
+            item("title", 150, 110),
+            item("edge", 375, 200),
+            item("away", 900, 600),
+            item("parked", 2500, 0),
+            item("other", 250, 310),
+        ]
+        .into_iter()
+        .collect();
+        let full = Rect::from_xywh(100, 100, 300, 300);
+        let rolled = Rect::from_xywh(100, 100, 300, 30);
+        let mut second = placed(2, Rect::from_xywh(300, 300, 300, 300));
+        second.cover = second.rect;
+        let pl = [placed(1, rolled), second];
+        let covered: BTreeMap<String, Point> = [("hidden".to_owned(), Point::new(250, 180))]
+            .into_iter()
+            .collect();
+        let mut with_hidden = items.clone();
+        with_hidden.extend([item("hidden", 3000, 0)]);
+        let inp = LayoutInput {
+            layout: &l,
+            placed: &pl,
+            items: &with_hidden,
+            desktop_spacing: CELL,
+            spacing_percent: 100,
+            icon_size: 48,
+            virtual_screen: vs(),
+            park_free: false,
+            covered: &covered,
+        };
+        let mut found = free_under(&inp, FenceId(1), full, rolled);
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        // Fenced, under the title, across the edge, away, parked for
+        // another reason or under another fence: left out. A covered icon
+        // counts at its home.
+        assert_eq!(
+            found,
+            vec![
+                ("hidden".to_owned(), Point::new(250, 180)),
+                ("inside".to_owned(), Point::new(150, 200)),
+            ]
+        );
     }
 
     #[test]

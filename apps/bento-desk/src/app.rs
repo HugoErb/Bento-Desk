@@ -813,6 +813,21 @@ impl App {
         }
     }
 
+    /// Inputs of a layout pass of the current page with the fences `placed`.
+    pub fn layout_input<'a>(&'a self, placed: &'a [Placed]) -> Option<LayoutInput<'a>> {
+        Some(LayoutInput {
+            layout: self.state.layout(&self.layout_key)?,
+            placed,
+            items: &self.items,
+            desktop_spacing: self.spacing,
+            spacing_percent: self.config.layout.icon_spacing,
+            icon_size: self.icon_size,
+            virtual_screen: self.virtual_screen(),
+            park_free: self.quick_hidden && !self.config.quick_hide.keep_free_icons,
+            covered: &self.state.covered_free_icons,
+        })
+    }
+
     /// Recomputes every icon position and asks Explorer to move icons,
     /// without redrawing the frames (used while a fence is dragged).
     /// Returns false when nothing was laid out.
@@ -821,20 +836,9 @@ impl App {
             self.update_hit_data();
             return false;
         }
-        let Some(layout) = self.state.layout(&self.layout_key) else {
-            return false;
-        };
         let placed = self.placed();
-        let inp = LayoutInput {
-            layout,
-            placed: &placed,
-            items: &self.items,
-            desktop_spacing: self.spacing,
-            spacing_percent: self.config.layout.icon_spacing,
-            icon_size: self.icon_size,
-            virtual_screen: self.virtual_screen(),
-            park_free: self.quick_hidden && !self.config.quick_hide.keep_free_icons,
-            covered: &self.state.covered_free_icons,
+        let Some(inp) = self.layout_input(&placed) else {
+            return false;
         };
         let targets = sync::targets(&inp);
         let covered = sync::covered_homes(&inp);
@@ -864,8 +868,9 @@ impl App {
         true
     }
 
-    /// Starts loading the images of the fenced desktop icons not loaded yet,
-    /// for the copies drawn during roll animations.
+    /// Starts loading the images of the fenced desktop icons, and of the
+    /// free ones under a fence, not loaded yet, for the copies drawn during
+    /// roll animations.
     pub fn ensure_desk_icons(&mut self) {
         let metrics = (self.icon_size, self.spacing.width);
         if self.desk_icons_metrics != metrics {
@@ -876,9 +881,11 @@ impl App {
         let Some(layout) = self.state.layout(&self.layout_key) else {
             return;
         };
+        let free = self.free_under_fences();
         // Missing, or the file or its name changed since it was read.
         let missing: Vec<(String, (Option<u64>, String))> = layout
             .fenced_items()
+            .chain(free.iter())
             .filter_map(|k| {
                 let info = &self.items.get(k.as_str())?.info;
                 let fresh = self

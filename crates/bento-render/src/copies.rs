@@ -183,6 +183,21 @@ pub fn icon_painted(shot: &Image, at: Point, icon: &IconImage, m: &CopyMetrics) 
     wrong * 20 <= compared
 }
 
+/// Whether the place of an icon at `at` is empty in `shot` (pixels of the
+/// desktop list view as it paints them, transparent where it has no
+/// icon): Explorer has moved the real icon away and painted the place
+/// again. Outside the shot counts as empty.
+pub fn icon_cleared(shot: &Image, at: Point, m: &CopyMetrics) -> bool {
+    let size = m.icon_size.max(1);
+    let (rect, _) = copy_rects(at, m, 0.0);
+    let (left, top) = (rect.left as i32, rect.top as i32);
+    let (sw, sh) = (shot.width as i32, shot.height as i32);
+    (top.max(0)..(top + size).min(sh)).all(|y| {
+        (left.max(0)..(left + size).min(sw))
+            .all(|x| shot.pixels[((y * sw + x) * 4 + 3) as usize] == 0)
+    })
+}
+
 /// The real icon of an item at `at` as Explorer painted it in `shot`,
 /// premultiplied: its image square with what Explorer draws over it
 /// (shortcut arrow, shield, other overlays). Copied from there, a copy is
@@ -314,6 +329,25 @@ mod tests {
             &real,
             &metrics()
         ));
+    }
+
+    #[test]
+    fn moved_away_icon_leaves_its_place_empty() {
+        let real = icon(solid(48, 48, [30, 120, 220, 255]));
+        let mut shot = solid(200, 200, [0, 0, 0, 0]);
+        let at = Point::new(40, 30);
+        assert!(icon_cleared(&shot, at, &metrics()));
+        paint(&mut shot, &real.image, at);
+        assert!(!icon_cleared(&shot, at, &metrics()));
+        // A single pixel left (an edge being repainted) is not empty yet.
+        let mut edge = solid(200, 200, [0, 0, 0, 0]);
+        let (r, _) = copy_rects(at, &metrics(), 0.0);
+        let j = (((r.bottom as u32 - 1) * 200 + r.right as u32 - 1) * 4 + 3) as usize;
+        edge.pixels[j] = 40;
+        assert!(!icon_cleared(&edge, at, &metrics()));
+        // Another place, or partly outside the shot.
+        assert!(icon_cleared(&shot, Point::new(120, 120), &metrics()));
+        assert!(icon_cleared(&shot, Point::new(180, 190), &metrics()));
     }
 
     #[test]

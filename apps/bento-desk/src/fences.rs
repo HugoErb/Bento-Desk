@@ -55,11 +55,17 @@ const HANDOFF_MS: u64 = 400;
 /// once Explorer has moved them, the time it takes to paint them (about
 /// one screen refresh).
 const HANDOFF_PAINT_MS: u64 = 20;
+/// Before a fence with icon copies rolls up, how long it waits at most for
+/// Explorer to move the real icons away (it takes 50 to 150 ms): until
+/// then it keeps its height, the copies over the real icons, which would
+/// otherwise stay visible under the rising bottom edge.
+const CLEAR_MAX_MS: u64 = 250;
 /// Identifies a watch of the real icons (see [`App::watch_icons_painted`]).
 static PAINT_TOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
 /// Height animation between the rolled-up and the open rectangle. The top
-/// edge stays in place, the bottom edge moves.
+/// edge stays in place, the bottom edge moves. It may start later than
+/// created (see [`CLEAR_MAX_MS`]).
 #[derive(Clone, Copy, Debug)]
 pub struct RollAnim {
     from_bottom: i32,
@@ -123,6 +129,14 @@ pub struct FenceUi {
     handoff: Option<std::time::Instant>,
     /// Watch of the real icons running for this handoff, 0 when none.
     paint_token: usize,
+    /// The animation waits for Explorer to move real icons away before it
+    /// starts (see [`CLEAR_MAX_MS`]); no copy is drawn yet.
+    held: bool,
+    /// Free icons drawn as copies during this animation (key and home,
+    /// see [`crate::sync::free_under`]), in `free_window`.
+    free: Vec<(String, Point)>,
+    free_window: Option<OwnedWindow>,
+    free_surface: Option<Surface>,
     /// When the pointer was first seen outside the temporarily opened
     /// fence (delay before rolling up again).
     left_at: Option<std::time::Instant>,
@@ -145,9 +159,20 @@ impl FenceUi {
         self.anim.is_some() || self.handoff.is_some()
     }
 
-    /// Icon copies are drawn now.
+    /// Icon copies are drawn now: during the animation, and while the
+    /// real icons come back after unrolling.
     fn shows_copies(&self) -> bool {
-        self.copies && self.animating() && !self.hidden && !self.portal
+        let unrolled = self.handoff.is_some() && self.shown_open == Some(true);
+        self.copies
+            && (self.anim.is_some() || unrolled)
+            && !self.held
+            && !self.hidden
+            && !self.portal
+    }
+
+    /// Copies of the free icons are drawn now.
+    fn shows_free(&self) -> bool {
+        !self.free.is_empty() && self.animating() && !self.held && !self.hidden
     }
 
     pub fn owns(&self, h: Hwnd) -> bool {
@@ -169,6 +194,12 @@ impl FenceUi {
                 portal: self.portal,
                 clip_bottom: Some(m.body(&self.rect).bottom),
                 copies: self.copies,
+                // Free icons drawn as copies stay hidden all along.
+                cover: if self.free.is_empty() {
+                    self.rect
+                } else {
+                    self.full_rect
+                },
             };
         }
         let open = !self.rolled || self.temp_open;
@@ -185,6 +216,7 @@ impl FenceUi {
             portal: self.portal,
             clip_bottom: None,
             copies: false,
+            cover: self.rect,
         }
     }
 
@@ -384,6 +416,10 @@ impl App {
             copies: false,
             handoff: None,
             paint_token: 0,
+            held: false,
+            free: Vec::new(),
+            free_window: None,
+            free_surface: None,
             left_at: None,
             hovered_frame: false,
             hovered_body: false,
@@ -432,7 +468,20 @@ impl App {
                     .filter(|k| self.items.contains_key(k.as_str()))
                     .all(|k| self.desk_icon(k).is_some())
         });
+        let docked = mon
+            .as_ref()
+            .and_then(|m| snap::docked_edge(&full, &m.work, 2))
+            .is_some();
+        let rolled = fence.rolled_up || (fence.auto_rollup && docked);
+        let open = !rolled || self.fences[i].temp_open;
         let animate = self.config.rollup.animate;
+        let turning = animate && self.fences[i].shown_open.is_some_and(|o| o != open);
+        let dpi = mon.as_ref().map_or(self.fences[i].dpi, |m| m.dpi.max(96));
+        let free = if turning {
+            self.free_copies(i, full, FrameMetrics::for_dpi(dpi).rolled(&full))
+        } else {
+            Vec::new()
+        };
         let anim_ms = self
             .config
             .rollup
@@ -443,26 +492,32 @@ impl App {
             ui.dpi = m.dpi.max(96);
             ui.monitor = m.id.clone();
         }
-        let docked = mon
-            .as_ref()
-            .and_then(|m| snap::docked_edge(&full, &m.work, 2))
-            .is_some();
-        ui.rolled = fence.rolled_up || (fence.auto_rollup && docked);
+        ui.rolled = rolled;
         ui.portal = fence.active().is_some_and(|t| t.content.is_portal());
         ui.full_rect = full;
         let m = FrameMetrics::for_dpi(ui.dpi);
-        let open = !ui.rolled || ui.temp_open;
         let target = if open { full } else { m.rolled(&full) };
         let now = std::time::Instant::now();
-        let mut start_anim = false;
+        let (mut start_anim, mut hold) = (false, false);
         if !animate {
             ui.anim = None;
-        } else if ui.shown_open.is_some_and(|o| o != open) {
+        } else if turning {
+            // Real icons the copies replace are on screen (the fence icons
+            // when it rolls up, the free icons it is about to cover when
+            // it unrolls): the fence waits until Explorer has moved them
+            // away.
+            hold = ui.anim.is_none() && if open { !free.is_empty() } else { copies_ready };
+            ui.held = hold;
+            ui.free = free;
             // Starts from the height shown now, so a reversal mid-way is
             // smooth too.
             ui.anim = Some(RollAnim {
                 from_bottom: ui.rect.bottom,
-                start: now,
+                start: if hold {
+                    now + std::time::Duration::from_millis(CLEAR_MAX_MS)
+                } else {
+                    now
+                },
                 duration_ms: anim_ms,
             });
             ui.copies = copies_ready;
@@ -493,6 +548,9 @@ impl App {
                 self.worker.send(crate::worker::Cmd::Metrics);
             }
         }
+        if hold {
+            self.watch_icons_cleared(i);
+        }
     }
 
     /// Advances the roll-up animations by one frame (called at each
@@ -504,8 +562,7 @@ impl App {
             if let Some(until) = self.fences[i].handoff {
                 if now >= until {
                     // The real icons are in place: remove the copies.
-                    self.fences[i].handoff = None;
-                    self.render_frame(i);
+                    self.end_handoff(i);
                 } else {
                     handing_off = true;
                 }
@@ -513,12 +570,22 @@ impl App {
             let Some(a) = self.fences[i].anim else {
                 continue;
             };
+            if self.fences[i].held && now >= a.start {
+                // Explorer did not tell in time: go on anyway.
+                self.fences[i].held = false;
+                self.fences[i].paint_token = 0;
+            }
             if a.done(now) {
-                self.fences[i].anim = None;
-                // Unrolled: the copies stay until the real icons are seen.
-                if self.fences[i].copies && self.fences[i].shown_open == Some(true) {
-                    self.fences[i].handoff =
-                        Some(now + std::time::Duration::from_millis(HANDOFF_MS));
+                let f = &mut self.fences[i];
+                f.anim = None;
+                // The copies stay until the real icons are seen: those of
+                // the fence once unrolled, the free icons once rolled up.
+                let unrolled = f.shown_open == Some(true);
+                if unrolled {
+                    f.free.clear();
+                }
+                if (unrolled && f.copies) || !f.free.is_empty() {
+                    f.handoff = Some(now + std::time::Duration::from_millis(HANDOFF_MS));
                     self.watch_icons_painted(i);
                     handing_off = true;
                 }
@@ -529,6 +596,7 @@ impl App {
             self.update_fence_geometry(i);
             self.render_backdrop(i);
             self.render_frame(i);
+            self.render_free(i);
         }
         if running {
             // Icons follow the moving bottom edge.
@@ -554,6 +622,205 @@ impl App {
         }
     }
 
+    /// Watches the list view until Explorer has moved away the real icons
+    /// replaced by copies when fence `i` starts rolling (see
+    /// [`CLEAR_MAX_MS`]), then starts its animation.
+    fn watch_icons_cleared(&mut self, i: usize) {
+        let places: Vec<Point> = if self.fences[i].shown_open == Some(true) {
+            self.fences[i].free.iter().map(|(_, p)| *p).collect()
+        } else {
+            self.copy_targets(i).into_iter().map(|(_, p)| p).collect()
+        };
+        let Some(listview) = self
+            .layer
+            .map(|l| l.listview)
+            .filter(|_| !places.is_empty())
+        else {
+            self.start_held_roll(i);
+            return;
+        };
+        let token = PAINT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.fences[i].paint_token = token;
+        crate::worker::watch_icons_async(
+            listview,
+            self.fences[i].full_rect,
+            crate::worker::Watch::Cleared(places),
+            self.copy_metrics(),
+            std::time::Duration::from_millis(CLEAR_MAX_MS),
+            self.paint_shots_tx.clone(),
+            (self.main.hwnd(), crate::app::WM_ICONS_PAINTED, token),
+        );
+    }
+
+    /// Starts now the animation of fence `i` waiting for real icons to
+    /// leave. The copies are shown first, then the list view is painted
+    /// without the real icons: the two are not seen together (the watch
+    /// left the screen as it was).
+    fn start_held_roll(&mut self, i: usize) {
+        let now = std::time::Instant::now();
+        let f = &mut self.fences[i];
+        f.held = false;
+        if let Some(a) = f.anim.as_mut() {
+            a.start = a.start.min(now);
+        }
+        let area = f.full_rect;
+        self.render_frame(i);
+        self.render_free(i);
+        if let Some(listview) = self.layer.map(|l| l.listview) {
+            let origin = listview.client_origin();
+            listview.repaint_now(area.offset(-origin.x, -origin.y));
+        }
+    }
+
+    /// Copies left after the animation of fence `i` go: the real icons are
+    /// in place.
+    fn end_handoff(&mut self, i: usize) {
+        let f = &mut self.fences[i];
+        f.handoff = None;
+        f.free.clear();
+        self.render_frame(i);
+        self.render_free(i);
+    }
+
+    /// Free icons that fence `i` covers when open (`full`) and shows when
+    /// rolled up (`rolled`), with their images ready: copies of them are
+    /// drawn while it rolls. None when an image is missing.
+    fn free_copies(&self, i: usize, full: Rect, rolled: Rect) -> Vec<(String, Point)> {
+        let ui = &self.fences[i];
+        if ui.hidden {
+            return Vec::new();
+        }
+        let placed = self.placed();
+        let Some(inp) = self.layout_input(&placed) else {
+            return Vec::new();
+        };
+        let free = crate::sync::free_under(&inp, ui.id, full, rolled);
+        if free.iter().all(|(k, _)| self.desk_icon(k).is_some()) {
+            free
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Keys of the free icons under the fences of the page (see
+    /// [`crate::sync::free_under`]).
+    pub(crate) fn free_under_fences(&self) -> Vec<String> {
+        let placed = self.placed();
+        let Some(inp) = self.layout_input(&placed) else {
+            return Vec::new();
+        };
+        self.fences
+            .iter()
+            .flat_map(|f| {
+                let rolled = FrameMetrics::for_dpi(f.dpi).rolled(&f.full_rect);
+                crate::sync::free_under(&inp, f.id, f.full_rect, rolled)
+            })
+            .map(|(k, _)| k)
+            .collect()
+    }
+
+    /// Draws the copies of the free icons of fence `i` below its moving
+    /// bottom edge, as if it slid over them, in a window of their own over
+    /// the desktop icons. While the fence waits for the real icons to
+    /// leave, the window is already shown, empty: shown later, it would
+    /// appear a screen refresh after them. Hidden when not needed.
+    fn render_free(&mut self, i: usize) {
+        let Some(layer) = self.layer else {
+            return;
+        };
+        let ui = &self.fences[i];
+        let (cell, icon) = (self.spacing, self.icon_size);
+        let area = |at: Point| {
+            Rect::from_xywh(
+                at.x + icon / 2 - cell.width / 2 - 2,
+                at.y,
+                cell.width + 4,
+                cell.height + 4,
+            )
+        };
+        let edge = ui.rect.bottom;
+        let draw = ui.shows_free();
+        let ready = ui.held && !ui.hidden;
+        let bounds = ui
+            .free
+            .iter()
+            .map(|(_, p)| area(*p))
+            .reduce(|a, b| a.union(&b))
+            .filter(|b| (draw || ready) && b.bottom > edge);
+        let Some(bounds) = bounds else {
+            if let Some(w) = &ui.free_window {
+                w.hwnd().show(false);
+            }
+            return;
+        };
+        let copies: Vec<IconCopy<'_>> = ui
+            .free
+            .iter()
+            .filter_map(|(key, p)| {
+                Some(IconCopy {
+                    icon: self.desk_icons.get(key.as_str())?.image.as_ref()?,
+                    label: &self.items.get(key.as_str())?.info.name,
+                    at: Point::new(p.x - bounds.left, p.y - bounds.top),
+                })
+            })
+            .collect();
+        let metrics = self.copy_metrics();
+        let font = &self.label_font;
+        let gfx = &self.gfx;
+        let ui = &mut self.fences[i];
+        if ui.free_window.is_none() {
+            match window::create(
+                CLASS_FENCE,
+                "",
+                Kind::LayeredChild {
+                    parent: layer.frame_parent,
+                },
+                Rect::from_xywh(0, 0, 10, 10),
+            ) {
+                Ok(w) => {
+                    layer.place_frame(w.hwnd());
+                    ui.free_window = Some(w);
+                }
+                Err(e) => {
+                    tracing::debug!("free icons window: {e}");
+                    return;
+                }
+            }
+        }
+        let (w, h) = (bounds.width(), bounds.height());
+        ensure_surface(&mut ui.free_surface, gfx, w, h, None);
+        let (Some(win), Some(s)) = (ui.free_window.as_ref(), ui.free_surface.as_mut()) else {
+            return;
+        };
+        // Only below the edge: above it, the fence covers them.
+        let clip = RectF::new(0.0, (edge - bounds.top).max(0) as f32, w as f32, h as f32);
+        let res = s.draw(gfx, |c| {
+            if draw {
+                c.push_clip(clip);
+                draw_copies(c, &copies, &metrics, font);
+                c.pop_clip();
+            }
+        });
+        let o = DesktopLayer::origin_of(layer.frame_parent);
+        win.hwnd().set_rect(bounds.offset(-o.x, -o.y));
+        if res.is_ok()
+            && let Err(e) = s.present(win.hwnd())
+        {
+            tracing::debug!("present free icons: {e}");
+        }
+        win.hwnd().show(true);
+    }
+
+    /// Icons whose copies stay after the animation of fence `i` until the
+    /// real ones are seen (key and position given to Explorer).
+    fn handoff_targets(&self, i: usize) -> Vec<(String, Point)> {
+        if self.fences[i].shown_open == Some(true) {
+            self.copy_targets(i)
+        } else {
+            self.fences[i].free.clone()
+        }
+    }
+
     /// Watches the list view until Explorer has painted the real icons of
     /// fence `i` where its copies are. The copies stay until then: moved
     /// back on screen, an icon whose image Explorer has forgotten (after a
@@ -564,7 +831,7 @@ impl App {
             return;
         };
         let icons: Vec<(Point, bento_render::copies::IconImage)> = self
-            .copy_targets(i)
+            .handoff_targets(i)
             .into_iter()
             .filter_map(|(key, pos)| Some((pos, self.desk_icon(&key)?.clone())))
             .collect();
@@ -574,10 +841,10 @@ impl App {
         let metrics = self.copy_metrics();
         let token = PAINT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.fences[i].paint_token = token;
-        crate::worker::wait_icons_painted_async(
+        crate::worker::watch_icons_async(
             listview,
             self.fences[i].full_rect,
-            icons,
+            crate::worker::Watch::Painted(icons),
             metrics,
             std::time::Duration::from_millis(HANDOFF_MS),
             self.paint_shots_tx.clone(),
@@ -587,7 +854,8 @@ impl App {
 
     /// The watch `token` ended: the real icons are painted (or the watch
     /// gave up), the copies go at once: the watch made Explorer paint them
-    /// on screen before telling.
+    /// on screen before telling. For a fence about to roll up, the real
+    /// icons are gone: it rolls up now.
     pub fn on_icons_painted(&mut self, token: usize, painted: bool) {
         let Some(i) = self
             .fences
@@ -598,40 +866,49 @@ impl App {
         };
         let f = &mut self.fences[i];
         f.paint_token = 0;
-        let handing_off = f.handoff.take().is_some();
+        if f.held {
+            self.start_held_roll(i);
+            return;
+        }
+        let targets = self.handoff_targets(i);
         if !painted {
             // An icon or the icon size may have changed since its image was
             // read: check, and read the images of the fence again.
-            tracing::debug!("real icons of fence {:?} not seen", f.id);
+            tracing::debug!("real icons of fence {:?} not seen", self.fences[i].id);
             self.worker.send(crate::worker::Cmd::Metrics);
-            for (key, _) in self.copy_targets(i) {
-                self.desk_icons.remove(&key);
+            for (key, _) in &targets {
+                self.desk_icons.remove(key);
             }
             self.ensure_desk_icons();
         }
-        if handing_off {
-            self.render_frame(i);
+        if self.fences[i].handoff.is_some() {
+            self.end_handoff(i);
         }
         let shots: Vec<crate::worker::PaintedShot> = self.paint_shots_rx.try_iter().collect();
         if let Some((_, origin, shot)) = shots.into_iter().find(|s| s.0 == token) {
-            self.adopt_painted_icons(i, origin, &shot);
+            self.adopt_painted_icons(&targets, origin, &shot);
         }
     }
 
-    /// Takes the images of the copies of fence `i` from the real icons
-    /// Explorer just painted (`shot`, top-left corner at `origin` on
-    /// screen): the next copies are then exact for every icon, whatever
-    /// image or overlay Explorer chose. Labels keep their own drawing (the
-    /// list view paints text without transparency).
-    fn adopt_painted_icons(&mut self, i: usize, origin: Point, shot: &bento_core::image::Image) {
+    /// Takes the images of the copies of `icons` (key and position) from
+    /// the real icons Explorer just painted (`shot`, top-left corner at
+    /// `origin` on screen): the next copies are then exact for every icon,
+    /// whatever image or overlay Explorer chose. Labels keep their own
+    /// drawing (the list view paints text without transparency).
+    fn adopt_painted_icons(
+        &mut self,
+        icons: &[(String, Point)],
+        origin: Point,
+        shot: &bento_core::image::Image,
+    ) {
         let metrics = self.copy_metrics();
         let mut taken = 0;
-        for (key, pos) in self.copy_targets(i) {
+        for (key, pos) in icons {
             let at = Point::new(pos.x - origin.x, pos.y - origin.y);
             let Some(image) = bento_render::copies::captured_icon(shot, at, &metrics) else {
                 continue;
             };
-            if let Some(icon) = self.desk_icons.get_mut(&key).and_then(|d| d.image.as_mut()) {
+            if let Some(icon) = self.desk_icons.get_mut(key).and_then(|d| d.image.as_mut()) {
                 icon.image = image;
                 icon.overlay = None;
                 icon.shield = None;

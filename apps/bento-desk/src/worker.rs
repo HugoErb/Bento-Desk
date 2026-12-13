@@ -17,6 +17,7 @@ use std::time::UNIX_EPOCH;
 use bento_core::geometry::{Point, Size};
 use bento_core::image::Image;
 use bento_core::items::{ItemInfo, ItemKind};
+use bento_render::copies::CopyMetrics;
 use bento_win::Hwnd;
 use bento_win::com::ComApartment;
 use bento_win::folderview::{ChildPidl, DesktopFolderView};
@@ -394,43 +395,66 @@ pub fn load_desk_icons_async(
 /// token, the screen position of its top-left corner and the pixels.
 pub type PaintedShot = (usize, Point, Image);
 
-/// Watches, on a new thread, until Explorer has painted the real icons
-/// `icons` (image and screen position given to Explorer) in `listview`,
-/// then sends the picture on `shots` and posts `msg` to `notify` with
-/// `token` and 1, or 0 at `timeout` or when the list view cannot be read.
-/// `area` (screen) holds them all.
+/// What a watch of the list view waits for (see [`watch_icons_async`]).
+pub enum Watch {
+    /// The real icons painted (image and screen position given to
+    /// Explorer).
+    Painted(Vec<(Point, bento_render::copies::IconImage)>),
+    /// The places of icons (screen positions) empty: Explorer moved the
+    /// icons away.
+    Cleared(Vec<Point>),
+}
+
+impl Watch {
+    fn done(&self, shot: &Image, area: bento_core::geometry::Rect, m: &CopyMetrics) -> bool {
+        let at = |pos: &Point| Point::new(pos.x - area.left, pos.y - area.top);
+        match self {
+            Watch::Painted(icons) => icons
+                .iter()
+                .all(|(pos, icon)| bento_render::copies::icon_painted(shot, at(pos), icon, m)),
+            Watch::Cleared(places) => places
+                .iter()
+                .all(|pos| bento_render::copies::icon_cleared(shot, at(pos), m)),
+        }
+    }
+}
+
+/// Watches, on a new thread, until `watch` is seen in `listview`, then
+/// posts `msg` to `notify` with `token` and 1, or 0 at `timeout` or when
+/// the list view cannot be read. `area` (screen) holds every icon. Once
+/// the real icons are painted, the picture is sent on `shots` first.
 ///
 /// Reading the list view uses up its pending repaints: until the end, the
-/// screen mostly keeps the picture it had before the icons came back, not
+/// screen mostly keeps the picture it had before the icons moved, not
 /// the generic icons Explorer shows while it reads the images it forgot.
-/// The copies drawn over it then look exactly right. At the end the area
-/// is repainted on screen before the message is posted, so the copies can
-/// go at once.
-pub fn wait_icons_painted_async(
+/// The copies drawn over it then look exactly right. Once the real icons
+/// are painted, the area is repainted on screen before the message is
+/// posted, so the copies can go at once. Once they are gone, it is left
+/// as it was: the caller draws the copies first, then has it repainted,
+/// so the real icons and their copies are not seen together.
+pub fn watch_icons_async(
     listview: Hwnd,
     area: bento_core::geometry::Rect,
-    icons: Vec<(Point, bento_render::copies::IconImage)>,
-    metrics: bento_render::copies::CopyMetrics,
+    watch: Watch,
+    metrics: CopyMetrics,
     timeout: std::time::Duration,
     shots: Sender<PaintedShot>,
     (notify, msg, token): (Hwnd, u32, usize),
 ) {
     let spawn = std::thread::Builder::new()
-        .name("icons-painted".into())
+        .name("icons-watch".into())
         .spawn(move || {
             let start = std::time::Instant::now();
             let origin = listview.client_origin();
             let client = area.offset(-origin.x, -origin.y);
-            let painted = loop {
+            let seen = loop {
                 let Some(shot) = listview.print_client(client) else {
                     break false;
                 };
-                let done = icons.iter().all(|(pos, icon)| {
-                    let at = Point::new(pos.x - area.left, pos.y - area.top);
-                    bento_render::copies::icon_painted(&shot, at, icon, &metrics)
-                });
-                if done {
-                    let _ = shots.send((token, area.origin(), shot));
+                if watch.done(&shot, area, &metrics) {
+                    if matches!(watch, Watch::Painted(_)) {
+                        let _ = shots.send((token, area.origin(), shot));
+                    }
                     break true;
                 }
                 if start.elapsed() >= timeout {
@@ -438,15 +462,21 @@ pub fn wait_icons_painted_async(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             };
-            listview.repaint_now(client);
+            let what = match watch {
+                Watch::Painted(_) => {
+                    listview.repaint_now(client);
+                    "painted"
+                }
+                Watch::Cleared(_) => "cleared",
+            };
             tracing::debug!(
-                "icons painted: {painted} after {} ms",
+                "icons {what}: {seen} after {} ms",
                 start.elapsed().as_millis()
             );
-            notify.post(msg, token, isize::from(painted));
+            notify.post(msg, token, isize::from(seen));
         });
     if let Err(e) = spawn {
-        tracing::error!("cannot start the paint watch thread: {e}");
+        tracing::error!("cannot start the icon watch thread: {e}");
         notify.post(msg, token, 0);
     }
 }

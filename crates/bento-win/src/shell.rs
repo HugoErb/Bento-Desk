@@ -292,6 +292,10 @@ pub fn desktop_item_image(
     })
 }
 
+/// Space Explorer leaves on each side of the text of an icon label
+/// (measured: where it cuts a long word with an ellipsis).
+const LABEL_MARGIN: i32 = 2;
+
 /// Label of a desktop icon drawn like Explorer draws it: GDI text in the
 /// icon title font at the system DPI, white, centered, two lines at most
 /// with an ellipsis, ClearType when the system uses it, over a soft dark
@@ -305,8 +309,8 @@ pub fn icon_label_image(text: &str, width: i32) -> Option<Image> {
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::{
         CreateDIBSection, CreateFontIndirectW, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL,
-        DT_END_ELLIPSIS, DT_NOPREFIX, DT_WORDBREAK, DrawTextW, GdiFlush, GetTextMetricsW, LOGFONTW,
-        SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+        DT_END_ELLIPSIS, DT_NOPREFIX, DT_WORD_ELLIPSIS, DT_WORDBREAK, DrawTextW, GdiFlush,
+        GetTextMetricsW, LOGFONTW, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForSystem, SystemParametersInfoForDpi};
     use windows::Win32::UI::WindowsAndMessaging::SPI_GETICONTITLELOGFONT;
@@ -360,15 +364,21 @@ pub fn icon_label_image(text: &str, width: i32) -> Option<Image> {
                 SetBkMode(dc, TRANSPARENT);
                 SetTextColor(dc, COLORREF(0x00FF_FFFF));
                 let n = (width as usize) * (height as usize) * 4;
-                let flags =
-                    DT_CENTER | DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX;
+                // A word wider than the label is cut with an ellipsis, not
+                // broken over two lines.
+                let flags = DT_CENTER
+                    | DT_WORDBREAK
+                    | DT_EDITCONTROL
+                    | DT_WORD_ELLIPSIS
+                    | DT_END_ELLIPSIS
+                    | DT_NOPREFIX;
                 // Like Explorer, the lines are centered in a box as wide as
                 // the longest one, itself centered: the rounding of short
-                // lines then matches.
+                // lines then matches. It keeps a margin on each side.
                 let mut calc = RECT {
                     left: 0,
                     top: 0,
-                    right: width,
+                    right: (width - 2 * LABEL_MARGIN).max(1),
                     bottom: 2 * line,
                 };
                 let mut w: Vec<u16> = text.encode_utf16().collect();
@@ -868,5 +878,45 @@ mod tests {
         assert_eq!((out.width, out.height), (46, 46));
         assert!(out.pixels.chunks_exact(4).all(|p| p == [10, 20, 30, 255]));
         drop(com);
+    }
+
+    /// Rows of a label image holding text (alpha above the shadow).
+    fn text_rows(img: &Image) -> Vec<u32> {
+        (0..img.height)
+            .filter(|&y| {
+                (0..img.width).any(|x| img.pixels[((y * img.width + x) * 4 + 3) as usize] > 200)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn long_word_labels_end_with_an_ellipsis_on_one_line() {
+        // Explorer cuts a word wider than the label with an ellipsis
+        // instead of breaking it over two lines.
+        let long = icon_label_image("99_seal2dagger_P.pak", 76).unwrap();
+        let two = icon_label_image("Visual Studio Code", 76).unwrap();
+        let (long_rows, two_rows) = (text_rows(&long), text_rows(&two));
+        let last = |rows: &[u32]| *rows.last().unwrap();
+        assert!(
+            last(&long_rows) < long.height / 2,
+            "one line expected, text down to row {} of {}",
+            last(&long_rows),
+            long.height
+        );
+        assert!(last(&two_rows) >= two.height / 2, "two lines expected");
+    }
+
+    #[test]
+    fn labels_leave_a_margin_on_each_side() {
+        // Measured on the desktop with a 96-pixel spacing: the ellipsis
+        // comes one letter earlier than in the full width.
+        let img = icon_label_image("99_seal2dagger_P.pak", 96).unwrap();
+        let cols: Vec<u32> = (0..img.width)
+            .filter(|&x| {
+                (0..img.height).any(|y| img.pixels[((y * img.width + x) * 4 + 3) as usize] > 200)
+            })
+            .collect();
+        let used = cols.last().unwrap() - cols.first().unwrap() + 1;
+        assert!(used <= 92, "text {used} pixels wide");
     }
 }
