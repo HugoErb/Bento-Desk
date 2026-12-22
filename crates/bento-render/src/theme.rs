@@ -7,6 +7,18 @@ pub const UI_FONT: &str = "Segoe UI Variable Text";
 /// Icon font available on Windows 10 and 11.
 pub const ICON_FONT: &str = "Segoe MDL2 Assets";
 
+/// Highlight color when the Windows accent is not used.
+const NEUTRAL_ACCENT: Rgba = Rgba::rgb(0x00, 0x78, 0xD4);
+
+/// Highlight color: the Windows accent color, unless the user turned that
+/// off (`use_windows`).
+pub fn accent(use_windows: bool) -> Rgba {
+    use_windows
+        .then(bento_win::dwm::accent_color)
+        .flatten()
+        .unwrap_or(NEUTRAL_ACCENT)
+}
+
 /// Colors of menus and overlays.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Theme {
@@ -56,7 +68,7 @@ impl Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Theme::new(true, Rgba::rgb(0x00, 0x78, 0xD4))
+        Theme::new(true, NEUTRAL_ACCENT)
     }
 }
 

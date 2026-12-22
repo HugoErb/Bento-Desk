@@ -82,8 +82,8 @@ Détection de la variante : l'app ne se fie pas au numéro de build. Elle inspec
 
 | Fenêtre | Parent et ordre Z | Rôle | Entrée souris |
 |---|---|---|---|
-| `FenceBackdrop` | Sous `SHELLDLL_DefView` | Fond coloré, flou, bordure | Aucune : la liste d'icônes est au-dessus. |
-| `FenceFrame` | Au-dessus de `SHELLDLL_DefView`, même parent | Barre de titre, onglets, bords de redimensionnement, bouton de défilement | Native sur les pixels visibles. Les pixels d'alpha 0 (le corps) laissent passer les clics vers les icônes. |
+| `FenceBackdrop` | Sous `SHELLDLL_DefView` | Fond coloré, flou, lueur intérieure | Aucune : la liste d'icônes est au-dessus. |
+| `FenceFrame` | Au-dessus de `SHELLDLL_DefView`, même parent | Barre de titre, onglets, bordure, bords de redimensionnement, bouton de défilement | Native sur les pixels visibles. Les pixels d'alpha 0 (le corps) laissent passer les clics vers les icônes. |
 
 Une fenêtre layered présentée par `UpdateLayeredWindow` ne reçoit pas les clics sur ses pixels d'alpha 0. Le corps du `FenceFrame` est donc « troué » : les icônes y restent pleinement natives (double-clic, menu contextuel, sélection multiple, glisser-déposer). Ce comportement est à confirmer pour une fenêtre enfant (spike S2).
 

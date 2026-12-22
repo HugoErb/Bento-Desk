@@ -2295,16 +2295,9 @@ impl App {
     }
 }
 
-/// Default highlight color when the Windows accent is not used.
-const NEUTRAL_ACCENT: bento_core::color::Rgba = bento_core::color::Rgba::rgb(0, 120, 212);
-
 /// Light or dark theme of Windows, with its accent color unless the user
 /// turned that off.
 fn system_theme(config: &AppConfig) -> Theme {
-    let accent = if config.appearance.use_accent_color {
-        bento_win::dwm::accent_color().unwrap_or(NEUTRAL_ACCENT)
-    } else {
-        NEUTRAL_ACCENT
-    };
+    let accent = bento_render::theme::accent(config.appearance.use_accent_color);
     Theme::new(!bento_win::system::apps_use_light_theme(), accent)
 }

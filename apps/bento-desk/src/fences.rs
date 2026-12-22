@@ -14,7 +14,7 @@ use bento_core::snap::{self, Edges, SnapConfig};
 use bento_render::copies::{CopyMetrics, IconCopy, draw_copies};
 use bento_render::fence::{
     BackdropView, FrameHit, FrameLayout, FrameView, PortalHeader, ScrollView, TabView,
-    border_width, draw_backdrop, draw_frame,
+    border_width, draw_backdrop, draw_frame, glow_follows_hover,
 };
 use bento_win::Hwnd;
 use bento_win::desktop::DesktopLayer;
@@ -175,6 +175,11 @@ impl FenceUi {
         !self.free.is_empty() && self.animating() && !self.held && !self.hidden
     }
 
+    /// The mouse is over the fence.
+    fn hovered(&self) -> bool {
+        self.hovered_frame || self.hovered_body
+    }
+
     pub fn owns(&self, h: Hwnd) -> bool {
         self.backdrop.hwnd() == h || self.frame.hwnd() == h
     }
@@ -286,7 +291,7 @@ impl App {
             .layout()
             .and_then(|l| l.fence(ui.id))
             .and_then(Fence::active);
-        border_width(&effective_style(self, tab))
+        border_width(&effective_style(self, tab), ui.dpi)
     }
 
     /// Squeezes that keep the fences of the current page inside the work
@@ -987,7 +992,9 @@ impl App {
                 .and_then(Fence::active),
         );
         let blur = self.blur_for(i).map(|(img, at)| (img.clone(), at));
-        let highlight = self.fences[i].drop_tab.map(|_| self.theme.accent);
+        let accent = self.theme.accent;
+        let highlight = self.fences[i].drop_tab.map(|_| accent);
+        let hovered = self.fences[i].hovered();
         let gfx = &self.gfx;
         let ui = &mut self.fences[i];
         let animating = ui.anim.map(|_| ui.full_rect.height());
@@ -1003,11 +1010,26 @@ impl App {
             tint,
             blur: blur.as_ref().map(|(img, at)| (img, *at)),
             highlight,
+            hovered,
+            accent,
         };
         if s.draw(gfx, |c| draw_backdrop(c, &view)).is_ok()
             && let Err(e) = s.present(ui.backdrop.hwnd())
         {
             tracing::debug!("present backdrop: {e}");
+        }
+    }
+
+    /// Draws the background again after the mouse entered or left fence `i`,
+    /// when it depends on it.
+    fn render_hover_glow(&mut self, i: usize) {
+        let Some(ui) = self.fences.get(i) else { return };
+        let tab = self
+            .layout()
+            .and_then(|l| l.fence(ui.id))
+            .and_then(Fence::active);
+        if glow_follows_hover(&effective_style(self, tab)) {
+            self.render_backdrop(i);
         }
     }
 
@@ -1025,7 +1047,7 @@ impl App {
                     .unwrap_or_else(|| effective_style(self, Some(t)).tint.to_rgba()),
             })
             .collect();
-        let hovered = ui.hovered_frame || ui.hovered_body;
+        let hovered = ui.hovered();
         let title_visible = match style.title_mode {
             TitleMode::Always => true,
             TitleMode::Hover => hovered || ui.rolled,
@@ -1067,7 +1089,7 @@ impl App {
             tabs,
             active_tab: active,
             title_visible,
-            hovered: ui.hovered_frame || ui.hovered_body,
+            hovered: ui.hovered(),
             rolled_up: rolled,
             scroll: (!ui.portal).then_some(ScrollView {
                 first_row: scroll_row.min(ui.max_scroll),
@@ -1113,6 +1135,8 @@ impl App {
                     tint,
                     blur: blur.as_ref().map(|(img, at)| (img, *at)),
                     highlight: None,
+                    hovered: view.hovered,
+                    accent,
                 };
                 draw_backdrop(c, &bv);
                 if !rolled && let Some(pd) = &portal_draw {
@@ -1260,6 +1284,7 @@ impl App {
                     self.check_collapse();
                 }
                 if i < self.fences.len() {
+                    self.render_hover_glow(i);
                     self.render_frame(i);
                 }
             }
@@ -1352,6 +1377,7 @@ impl App {
                 self.set_temp_open(i, true);
                 return;
             }
+            self.render_hover_glow(i);
         }
         self.fences[i].mouse = Some(local);
         let Some(drag) = self.fences[i].drag else {
@@ -1564,6 +1590,7 @@ impl App {
                 if !h && self.fences[i].temp_open {
                     self.set_timer(Timer::Collapse, 0);
                 }
+                self.render_hover_glow(i);
                 self.render_frame(i);
             }
         }

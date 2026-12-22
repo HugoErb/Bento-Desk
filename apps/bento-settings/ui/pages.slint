@@ -1,7 +1,7 @@
 // Pages of the settings window. Each page reads and writes the globals and
 // reports changes through their callbacks.
 
-import { Button, Switch, ComboBox, Slider, SpinBox, LineEdit, TextEdit, AboutSlint } from "std-widgets.slint";
+import { Button, Switch, CheckBox, ComboBox, Slider, SpinBox, LineEdit, TextEdit, AboutSlint } from "std-widgets.slint";
 import { Theme, App, Cfg, Desk, Style, Rules, Snaps, Sys } from "globals.slint";
 import { Glyph, PageHeader, SectionLabel, Card, Panel, HotkeyField, FencePreview, FontPicker, ScrollPage, ColorPicker } from "widgets.slint";
 
@@ -11,6 +11,45 @@ component SliderValue inherits Text {
     color: Theme.text2;
     horizontal-alignment: right;
     vertical-alignment: center;
+}
+
+/// Color picker followed by a transparency slider.
+component ColorPanel inherits Panel {
+    in-out property <float> hue;
+    in-out property <float> saturation;
+    in-out property <float> lightness;
+    in-out property <float> transparency;
+    callback edited();
+    ColorPicker {
+        hue <=> root.hue;
+        saturation <=> root.saturation;
+        lightness <=> root.lightness;
+        edited => {
+            root.edited();
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        Text {
+            text: @tr("Transparency");
+            color: Theme.text;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+        }
+        Slider {
+            width: 240px;
+            minimum: 0;
+            maximum: 100;
+            value <=> root.transparency;
+            changed => {
+                root.edited();
+            }
+        }
+        SliderValue {
+            text: round(root.transparency) + " %";
+        }
+    }
 }
 
 component StatusDot inherits Rectangle {
@@ -270,20 +309,7 @@ export component AppearancePage inherits ScrollPage {
         }
     }
 
-    FencePreview {
-        fill: Style.preview-fill;
-        text-color: Style.preview-text;
-        title-fill: Style.preview-title-fill;
-        title: Style.preview-title;
-        title-mode: Style.title-mode;
-        title-size: Style.title-size * 1px;
-        bold: Style.title-bold;
-        font: Style.title-font;
-        title-align: Style.title-align;
-        radius: Style.corner-radius * 1px;
-        border: Style.border;
-        blur: Style.effect == 1;
-    }
+    FencePreview { }
 
     if Style.target == 0 || !Style.use-default: VerticalLayout {
         spacing: 4px;
@@ -479,48 +505,248 @@ export component AppearancePage inherits ScrollPage {
             }
         }
 
-        if Style.title-bg-mode == 1: Panel {
-            ColorPicker {
-                hue <=> Style.title-bg-hue;
-                saturation <=> Style.title-bg-saturation;
-                lightness <=> Style.title-bg-lightness;
-                edited => {
-                    Style.changed();
-                }
-            }
-            HorizontalLayout {
-                spacing: 12px;
-                Text {
-                    text: @tr("Transparency");
-                    color: Theme.text;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-                Slider {
-                    width: 240px;
-                    minimum: 0;
-                    maximum: 100;
-                    value <=> Style.title-bg-transparency;
-                    changed => {
-                        Style.changed();
-                    }
-                }
-                SliderValue {
-                    text: round(Style.title-bg-transparency) + " %";
-                }
+        if Style.title-bg-mode == 1: ColorPanel {
+            hue <=> Style.title-bg-hue;
+            saturation <=> Style.title-bg-saturation;
+            lightness <=> Style.title-bg-lightness;
+            transparency <=> Style.title-bg-transparency;
+            edited => {
+                Style.changed();
             }
         }
 
         SectionLabel {
-            text: @tr("Shape");
+            text: @tr("Border");
         }
 
         Card {
+            title: @tr("Show the border");
+            Switch {
+                checked <=> Style.border;
+                toggled => {
+                    Style.changed();
+                }
+            }
+        }
+
+        if Style.border: Card {
+            title: @tr("Thickness");
+            Slider {
+                width: 240px;
+                minimum: 1;
+                maximum: 6;
+                value <=> Style.border-thickness;
+                changed => {
+                    Style.changed();
+                }
+            }
+            SliderValue {
+                text: round(Style.border-thickness) + " px";
+            }
+        }
+
+        if Style.border: Card {
+            title: @tr("Line style");
+            ComboBox {
+                width: 240px;
+                model: [@tr("Solid"), @tr("Dashes"), @tr("Dots"), @tr("Double")];
+                current-index <=> Style.border-line;
+                selected => {
+                    Style.changed();
+                }
+            }
+        }
+
+        if Style.border: Card {
+            title: @tr("Sides");
+            CheckBox {
+                text: @tr("Top");
+                checked <=> Style.border-top;
+                toggled => {
+                    Style.changed();
+                }
+            }
+            CheckBox {
+                text: @tr("Right");
+                checked <=> Style.border-right;
+                toggled => {
+                    Style.changed();
+                }
+            }
+            CheckBox {
+                text: @tr("Bottom");
+                checked <=> Style.border-bottom;
+                toggled => {
+                    Style.changed();
+                }
+            }
+            CheckBox {
+                text: @tr("Left");
+                checked <=> Style.border-left;
+                toggled => {
+                    Style.changed();
+                }
+            }
+        }
+
+        if Style.border: Card {
+            title: @tr("Border color");
+            description: @tr("Automatic: a thin light or dark line, depending on the Bento color.");
+            ComboBox {
+                width: 240px;
+                model: [@tr("Automatic"), @tr("Windows accent color"), @tr("Bento color"), @tr("Custom")];
+                current-index <=> Style.border-source;
+                selected => {
+                    Style.changed();
+                }
+            }
+        }
+
+        if Style.border && Style.border-source == 3: ColorPanel {
+            hue <=> Style.border-hue;
+            saturation <=> Style.border-saturation;
+            lightness <=> Style.border-lightness;
+            transparency <=> Style.border-transparency;
+            edited => {
+                Style.changed();
+            }
+        }
+
+        if Style.border && (Style.border-source == 1 || Style.border-source == 2): Card {
+            title: @tr("Transparency");
+            Slider {
+                width: 240px;
+                minimum: 0;
+                maximum: 100;
+                value <=> Style.border-transparency;
+                changed => {
+                    Style.changed();
+                }
+            }
+            SliderValue {
+                text: round(Style.border-transparency) + " %";
+            }
+        }
+
+        if Style.border: Card {
+            title: @tr("Gradient");
+            description: @tr("The border goes from its color to a second one.");
+            Switch {
+                checked <=> Style.gradient;
+                toggled => {
+                    Style.changed();
+                }
+            }
+        }
+
+        if Style.border && Style.gradient: ColorPanel {
+            hue <=> Style.gradient-hue;
+            saturation <=> Style.gradient-saturation;
+            lightness <=> Style.gradient-lightness;
+            transparency <=> Style.gradient-transparency;
+            edited => {
+                Style.changed();
+            }
+        }
+
+        if Style.border && Style.gradient: Card {
+            title: @tr("Gradient angle");
+            Slider {
+                width: 240px;
+                minimum: 0;
+                maximum: 360;
+                value <=> Style.gradient-angle;
+                changed => {
+                    Style.changed();
+                }
+            }
+            SliderValue {
+                text: round(Style.gradient-angle) + " °";
+            }
+        }
+
+        if Style.border: Card {
+            title: @tr("When the mouse is over the Bento");
+            ComboBox {
+                width: 240px;
+                model: [@tr("Same border"), @tr("Border visible only then"), @tr("Another color")];
+                current-index <=> Style.border-hover;
+                selected => {
+                    Style.changed();
+                }
+            }
+        }
+
+        if Style.border && Style.border-hover == 2: ColorPanel {
+            hue <=> Style.hover-hue;
+            saturation <=> Style.hover-saturation;
+            lightness <=> Style.hover-lightness;
+            transparency <=> Style.hover-transparency;
+            edited => {
+                Style.changed();
+            }
+        }
+
+        if Style.border: Card {
+            title: @tr("Inner glow");
+            description: @tr("Fades from the border towards the inside, 0 = none.");
+            Slider {
+                width: 240px;
+                minimum: 0;
+                maximum: 32;
+                value <=> Style.glow-size;
+                changed => {
+                    Style.changed();
+                }
+            }
+            SliderValue {
+                text: round(Style.glow-size) + " px";
+            }
+        }
+
+        if Style.border && Style.glow-size >= 0.5: Card {
+            title: @tr("Glow strength");
+            Slider {
+                width: 240px;
+                minimum: 0;
+                maximum: 100;
+                value <=> Style.glow-strength;
+                changed => {
+                    Style.changed();
+                }
+            }
+            SliderValue {
+                text: round(Style.glow-strength) + " %";
+            }
+        }
+
+        if Style.border: Card {
+            title: @tr("Line under the title");
+            description: @tr("In the color of the border, 0 = none.");
+            Slider {
+                width: 240px;
+                minimum: 0;
+                maximum: 4;
+                value <=> Style.title-line;
+                changed => {
+                    Style.changed();
+                }
+            }
+            SliderValue {
+                text: round(Style.title-line) + " px";
+            }
+        }
+
+        SectionLabel {
+            text: @tr("Corners");
+        }
+
+        if !Style.each-corner: Card {
             title: @tr("Corner radius");
             Slider {
                 width: 240px;
                 minimum: 0;
-                maximum: 20;
+                maximum: 32;
                 value <=> Style.corner-radius;
                 changed => {
                     Style.changed();
@@ -532,12 +758,82 @@ export component AppearancePage inherits ScrollPage {
         }
 
         Card {
-            title: @tr("Border");
+            title: @tr("Set each corner");
             Switch {
-                checked <=> Style.border;
+                checked <=> Style.each-corner;
                 toggled => {
+                    if (Style.each-corner) {
+                        Style.corner-top-left = Style.corner-radius;
+                        Style.corner-top-right = Style.corner-radius;
+                        Style.corner-bottom-right = Style.corner-radius;
+                        Style.corner-bottom-left = Style.corner-radius;
+                    }
                     Style.changed();
                 }
+            }
+        }
+
+        if Style.each-corner: Card {
+            title: @tr("Top left corner");
+            Slider {
+                width: 240px;
+                minimum: 0;
+                maximum: 32;
+                value <=> Style.corner-top-left;
+                changed => {
+                    Style.changed();
+                }
+            }
+            SliderValue {
+                text: round(Style.corner-top-left) + " px";
+            }
+        }
+
+        if Style.each-corner: Card {
+            title: @tr("Top right corner");
+            Slider {
+                width: 240px;
+                minimum: 0;
+                maximum: 32;
+                value <=> Style.corner-top-right;
+                changed => {
+                    Style.changed();
+                }
+            }
+            SliderValue {
+                text: round(Style.corner-top-right) + " px";
+            }
+        }
+
+        if Style.each-corner: Card {
+            title: @tr("Bottom right corner");
+            Slider {
+                width: 240px;
+                minimum: 0;
+                maximum: 32;
+                value <=> Style.corner-bottom-right;
+                changed => {
+                    Style.changed();
+                }
+            }
+            SliderValue {
+                text: round(Style.corner-bottom-right) + " px";
+            }
+        }
+
+        if Style.each-corner: Card {
+            title: @tr("Bottom left corner");
+            Slider {
+                width: 240px;
+                minimum: 0;
+                maximum: 32;
+                value <=> Style.corner-bottom-left;
+                changed => {
+                    Style.changed();
+                }
+            }
+            SliderValue {
+                text: round(Style.corner-bottom-left) + " px";
             }
         }
     }

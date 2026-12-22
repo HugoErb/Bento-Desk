@@ -498,6 +498,7 @@ dependencies = [
  "anyhow",
  "bento-config",
  "bento-core",
+ "bento-render",
  "bento-win",
  "embed-resource",
  "raw-window-handle",

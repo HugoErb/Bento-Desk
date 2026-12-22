@@ -175,11 +175,54 @@ export global Style {
     in-out property <float> title-bg-lightness;
     in-out property <float> title-bg-transparency;
     in-out property <float> corner-radius;
+    /// One radius per corner, instead of `corner-radius`.
+    in-out property <bool> each-corner;
+    in-out property <float> corner-top-left;
+    in-out property <float> corner-top-right;
+    in-out property <float> corner-bottom-right;
+    in-out property <float> corner-bottom-left;
     in-out property <bool> border;
-    in property <color> preview-fill;
-    in property <color> preview-text;
-    in property <color> preview-title-fill;
-    in property <string> preview-title;
+    in-out property <float> border-thickness: 1;
+    /// 0 solid, 1 dashes, 2 dots, 3 double.
+    in-out property <int> border-line;
+    in-out property <bool> border-top;
+    in-out property <bool> border-right;
+    in-out property <bool> border-bottom;
+    in-out property <bool> border-left;
+    /// 0 automatic, 1 Windows accent, 2 Bento color, 3 custom (border-hue...).
+    in-out property <int> border-source;
+    in-out property <float> border-hue;
+    in-out property <float> border-saturation;
+    in-out property <float> border-lightness;
+    in-out property <float> border-transparency;
+    in-out property <bool> gradient;
+    in-out property <float> gradient-hue;
+    in-out property <float> gradient-saturation;
+    in-out property <float> gradient-lightness;
+    in-out property <float> gradient-transparency;
+    in-out property <float> gradient-angle;
+    /// 0 same, 1 visible only on hover, 2 another color (hover-hue...).
+    in-out property <int> border-hover;
+    in-out property <float> hover-hue;
+    in-out property <float> hover-saturation;
+    in-out property <float> hover-lightness;
+    in-out property <float> hover-transparency;
+    /// 0 = none.
+    in-out property <float> glow-size;
+    in-out property <float> glow-strength;
+    /// Line under the title, 0 = none.
+    in-out property <float> title-line;
+    /// Bento drawn by the code of the desktop, for `preview-width` x
+    /// `preview-height`.
+    in property <image> preview-image;
+    out property <length> preview-width: 380px;
+    out property <length> preview-height: 172px;
+    /// Physical pixels per logical one.
+    in-out property <float> preview-scale: 1;
+    /// The mouse is over the preview.
+    in-out property <bool> preview-hovered;
+    /// The preview must be drawn again: hover or screen scale.
+    callback preview-changed();
     callback changed();
     callback target-changed();
     callback preset(int);

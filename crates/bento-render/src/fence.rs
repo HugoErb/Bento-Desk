@@ -9,9 +9,12 @@ use bento_core::color::Rgba;
 use bento_core::geometry::{Point, Rect, dip_to_px};
 use bento_core::grid::FrameMetrics;
 use bento_core::image::Image;
-use bento_core::model::{BackdropEffect, FenceStyle, TitleAlign};
+use bento_core::model::{
+    BackdropEffect, BorderColor, BorderHover, BorderLine, BorderStyle, FenceStyle, TitleAlign,
+};
+use bento_core::outline::{Corners, gradient_axis};
 use bento_core::snap::Edges;
-use bento_win::gfx::{Align, Canvas, RectF, TextStyle};
+use bento_win::gfx::{Align, Canvas, Dash, Paint, RectF, TextStyle};
 
 use crate::icons;
 use crate::theme::{ICON_FONT, Theme, scale};
@@ -252,7 +255,6 @@ fn title_placement(l: &FrameLayout, align: TitleAlign) -> (Rect, Align) {
 /// Draws a frame. `hover` is the local cursor position when hovered.
 pub fn draw_frame(c: &mut Canvas<'_>, v: &FrameView<'_>, l: &FrameLayout, hover: Option<Point>) {
     let s = scale(v.dpi);
-    let radius = f32::from(v.style.corner_radius) * s;
     let bg = v
         .tabs
         .get(v.active_tab)
@@ -263,6 +265,8 @@ pub fn draw_frame(c: &mut Canvas<'_>, v: &FrameView<'_>, l: &FrameLayout, hover:
     // Invisible but hit-testable resize ring.
     let rb = l.metrics.resize_border as f32;
     let (w, h) = (v.width as f32, v.height as f32);
+    let full = RectF::xywh(0.0, 0.0, w, h);
+    let corners = fence_corners(v.style, full, v.dpi);
     if !v.rolled_up {
         c.fill_rect(RectF::new(0.0, l.title.bottom as f32, rb, h), HIT);
         c.fill_rect(RectF::new(w - rb, l.title.bottom as f32, w, h), HIT);
@@ -274,14 +278,15 @@ pub fn draw_frame(c: &mut Canvas<'_>, v: &FrameView<'_>, l: &FrameLayout, hover:
     if v.title_visible {
         let band = v.style.title_band();
         if v.rolled_up {
-            c.fill_round_rect(title, radius, band);
+            c.fill_shape(title, &corners, band);
         } else {
             // Rounded top corners, square bottom ones, in a single fill: two
             // overlapping translucent fills would leave a darker strip.
+            let below = corners.0.into_iter().fold(0.0, f32::max);
             c.push_clip(title);
-            c.fill_round_rect(
-                RectF::new(title.left, title.top, title.right, title.bottom + radius),
-                radius,
+            c.fill_shape(
+                RectF::new(title.left, title.top, title.right, title.bottom + below),
+                &corners,
                 band,
             );
             c.pop_clip();
@@ -373,6 +378,31 @@ pub fn draw_frame(c: &mut Canvas<'_>, v: &FrameView<'_>, l: &FrameLayout, hover:
             c.text(g, RectF::from(r), &st);
         }
     }
+
+    // Border last: neither the title band nor icon copies hide it.
+    if let Some(paint) = border_paint(v.style, bg, v.accent, v.hovered, full) {
+        let line = v.style.border_style.title_line;
+        if line > 0 && v.title_visible && !v.rolled_up {
+            let line = f32::from(line.min(BorderStyle::MAX_TITLE_LINE));
+            // Between the sides of the border, not over them.
+            let [_, right, _, left] = v.style.border_style.sides.to_array();
+            let side = |on: bool| {
+                if on {
+                    line_px(v.style, v.dpi) as f32
+                } else {
+                    0.0
+                }
+            };
+            let under = RectF::new(
+                side(left),
+                title.bottom - (line * s).floor().max(1.0),
+                w - side(right),
+                title.bottom,
+            );
+            c.fill_rect(under, paint);
+        }
+        draw_border(c, full, v.style, v.dpi, paint);
+    }
 }
 
 /// Everything needed to draw a background.
@@ -388,41 +418,194 @@ pub struct BackdropView<'a> {
     pub blur: Option<(&'a Image, RectF)>,
     /// Highlight when the fence is a drop target or selected in Peek.
     pub highlight: Option<Rgba>,
+    /// The mouse is over the fence.
+    pub hovered: bool,
+    pub accent: Rgba,
+}
+
+/// Thickness of the border line, in physical pixels. The thinnest one is a
+/// single pixel at any scale, dots and double lines need a few to show.
+fn line_px(style: &FenceStyle, dpi: u32) -> i32 {
+    let b = &style.border_style;
+    let width = match b.width.min(BorderStyle::MAX_WIDTH) {
+        0 | 1 => 1,
+        dip => (f32::from(dip) * scale(dpi)).floor() as i32,
+    };
+    width.max(match b.line {
+        BorderLine::Solid | BorderLine::Dashed => 1,
+        BorderLine::Dotted => 2,
+        BorderLine::Double => 3,
+    })
 }
 
 /// Width of the border drawn around a fence, in physical pixels.
 /// Magnetism uses it so that two snapped fences share one border line.
-pub fn border_width(style: &FenceStyle) -> i32 {
-    i32::from(style.border)
+/// 0 when the border is not always there on every side: the fences then
+/// simply touch.
+pub fn border_width(style: &FenceStyle, dpi: u32) -> i32 {
+    let b = &style.border_style;
+    if style.border && b.hover != BorderHover::Only && b.sides.all() {
+        line_px(style, dpi)
+    } else {
+        0
+    }
 }
 
-/// Draws a background: blurred wallpaper (optional), tint, border.
+/// Corner radii of a fence drawn in `r`, in pixels.
+pub fn fence_corners(style: &FenceStyle, r: RectF, dpi: u32) -> Corners {
+    style
+        .corner_radii()
+        .to_px(scale(dpi))
+        .fit(r.width(), r.height())
+}
+
+/// The background of the fence changes when the mouse enters or leaves it
+/// (its border is part of the frame).
+pub fn glow_follows_hover(style: &FenceStyle) -> bool {
+    let b = &style.border_style;
+    style.border && b.glow_size > 0 && b.hover != BorderHover::Same
+}
+
+/// Color of the border of a fence of color `bg` drawn in `r`, `None` when
+/// it is not shown.
+pub fn border_paint(
+    style: &FenceStyle,
+    bg: Rgba,
+    accent: Rgba,
+    hovered: bool,
+    r: RectF,
+) -> Option<Paint> {
+    let b = &style.border_style;
+    if !style.border || (b.hover == BorderHover::Only && !hovered) {
+        return None;
+    }
+    if b.hover == BorderHover::Color && hovered {
+        return Some(b.hover_tint.to_rgba().into());
+    }
+    let custom = b.tint.to_rgba();
+    let color = match b.color {
+        BorderColor::Auto if bg.with_alpha(255).luminance() > 0.5 => Rgba::new(0, 0, 0, 0x30),
+        BorderColor::Auto => Rgba::new(255, 255, 255, 0x26),
+        BorderColor::Accent => accent.with_alpha(custom.a),
+        BorderColor::Fence => bg.with_alpha(custom.a),
+        BorderColor::Custom => custom,
+    };
+    Some(match b.gradient {
+        None => color.into(),
+        Some(g) => {
+            let (start, end) = gradient_axis(r.to_array(), f32::from(g.angle));
+            Paint::Linear {
+                start,
+                end,
+                from: color,
+                to: g.tint.to_rgba(),
+            }
+        }
+    })
+}
+
+/// Draws the border of a fence along the inside of `r`.
+pub fn draw_border(c: &mut Canvas<'_>, r: RectF, style: &FenceStyle, dpi: u32, paint: Paint) {
+    let corners = fence_corners(style, r, dpi);
+    let sides = style.border_style.sides.to_array();
+    let w = line_px(style, dpi) as f32;
+    let mut line = |width: f32, inset: f32, dash: Dash| {
+        let d = inset + width / 2.0;
+        c.stroke_shape(r.inset(d), &corners.inset(d), sides, width, dash, paint);
+    };
+    match style.border_style.line {
+        BorderLine::Solid => line(w, 0.0, Dash::Solid),
+        BorderLine::Dashed => line(
+            w,
+            0.0,
+            Dash::Dashes {
+                dash: w * 3.0 + 2.0,
+                gap: w * 2.0 + 1.0,
+            },
+        ),
+        BorderLine::Dotted => line(
+            w,
+            0.0,
+            Dash::Dots {
+                step: w * 2.0 + 1.0,
+            },
+        ),
+        BorderLine::Double => {
+            let thin = (w / 3.0).round().max(1.0);
+            line(thin, 0.0, Dash::Solid);
+            line(thin, w - thin, Dash::Solid);
+        }
+    }
+}
+
+/// Most lines drawn for a glow: it is drawn again at each frame of the
+/// roll-up animation.
+const GLOW_LINES: f32 = 16.0;
+
+/// Glow fading from the border towards the inside: nested lines, more and
+/// more transparent.
+fn draw_glow(c: &mut Canvas<'_>, r: RectF, style: &FenceStyle, dpi: u32, paint: Paint) {
+    let b = &style.border_style;
+    let size = f32::from(b.glow_size.min(BorderStyle::MAX_GLOW)) * scale(dpi);
+    if size <= 0.0 {
+        return;
+    }
+    // The automatic border is almost transparent, its glow would not show.
+    let paint = match paint {
+        Paint::Solid(p) if b.color == BorderColor::Auto && b.hover != BorderHover::Color => {
+            p.with_alpha(255).into()
+        }
+        p => p,
+    };
+    let corners = fence_corners(style, r, dpi);
+    let sides = b.sides.to_array();
+    let step = (size / GLOW_LINES).ceil();
+    let count = (size / step).ceil();
+    let strength = f32::from(b.glow_strength.min(100)) / 100.0;
+    let start = line_px(style, dpi) as f32;
+    for k in 0..count as i32 {
+        let at = k as f32 + 0.5;
+        let fade = (1.0 - at / count).powi(2);
+        let d = start + at * step;
+        c.stroke_shape(
+            r.inset(d),
+            &corners.inset(d),
+            sides,
+            step,
+            Dash::Solid,
+            paint.faded(strength * fade),
+        );
+    }
+}
+
+/// Draws a background: blurred wallpaper (optional), tint, glow. The border
+/// is part of the frame ([`draw_frame`]).
 pub fn draw_backdrop(c: &mut Canvas<'_>, v: &BackdropView<'_>) {
     let s = scale(v.dpi);
     // Fills cover the whole window so that two snapped fences, or a fence and
-    // a screen edge, meet without a half-transparent seam. Strokes stay
-    // centred on the outermost pixel.
+    // a screen edge, meet without a half-transparent seam.
     let full = RectF::xywh(0.0, 0.0, v.width as f32, v.height as f32);
-    let bw = border_width(v.style).max(1) as f32;
-    let r = full.inset(bw / 2.0);
-    let radius = f32::from(v.style.corner_radius) * s;
+    let corners = fence_corners(v.style, full, v.dpi);
     if v.style.effect == BackdropEffect::Blur
         && let Some((img, at)) = v.blur
     {
-        c.fill_round_rect_image(full, radius, img, at, 1.0);
+        c.fill_shape_image(full, &corners, img, at, 1.0);
     }
     let tint = v.tint.unwrap_or_else(|| v.style.tint.to_rgba());
-    c.fill_round_rect(full, radius, tint);
-    if v.style.border {
-        let border = if tint.with_alpha(255).luminance() > 0.5 {
-            Rgba::new(0, 0, 0, 0x30)
-        } else {
-            Rgba::new(255, 255, 255, 0x26)
-        };
-        c.stroke_round_rect(r, radius, border, bw);
+    c.fill_shape(full, &corners, tint);
+    if let Some(paint) = border_paint(v.style, tint, v.accent, v.hovered, full) {
+        draw_glow(c, full, v.style, v.dpi, paint);
     }
     if let Some(h) = v.highlight {
-        c.stroke_round_rect(r.inset(1.0), radius, h, 2.0 * s);
+        let width = 2.0 * s;
+        c.stroke_shape(
+            full.inset(1.5),
+            &corners,
+            [true; 4],
+            width,
+            Dash::Solid,
+            h.into(),
+        );
     }
 }
 
@@ -493,6 +676,64 @@ mod tests {
             l.hit(Point::new(285, 40), false),
             FrameHit::ScrollUp
         ));
+    }
+
+    #[test]
+    fn border_width_for_magnetism() {
+        let mut st = FenceStyle::default();
+        // One pixel by default, as before the border had settings.
+        assert_eq!(border_width(&st, 96), 1);
+        assert_eq!(border_width(&st, 144), 1);
+        assert_eq!(border_width(&st, 192), 1);
+        st.border_style.width = 4;
+        assert_eq!(border_width(&st, 120), 5);
+        st.border_style.width = 200;
+        assert_eq!(border_width(&st, 96), 6);
+        st.border_style.width = 1;
+        st.border_style.line = BorderLine::Double;
+        assert_eq!(border_width(&st, 96), 3);
+        // Never wider than the resize ring of the frame.
+        st.border_style.width = BorderStyle::MAX_WIDTH;
+        for dpi in [96, 120, 144, 168, 192, 240] {
+            assert!(border_width(&st, dpi) <= FrameMetrics::for_dpi(dpi).resize_border);
+        }
+        // Not always there on every side: nothing to share.
+        st.border_style.hover = BorderHover::Only;
+        assert_eq!(border_width(&st, 96), 0);
+        st.border_style.hover = BorderHover::Color;
+        assert_eq!(border_width(&st, 96), 6);
+        st.border_style.sides.left = false;
+        assert_eq!(border_width(&st, 96), 0);
+        st.border_style.sides.left = true;
+        st.border = false;
+        assert_eq!(border_width(&st, 96), 0);
+    }
+
+    #[test]
+    fn border_colors() {
+        let r = RectF::xywh(0.0, 0.0, 100.0, 50.0);
+        let accent = Rgba::rgb(10, 20, 30);
+        let bg = Rgba::new(200, 0, 0, 40);
+        let mut st = FenceStyle::default();
+        let paint = |st: &FenceStyle, hovered| border_paint(st, bg, accent, hovered, r);
+        assert_eq!(
+            paint(&st, false),
+            Some(Rgba::new(255, 255, 255, 0x26).into())
+        );
+        st.border_style.tint.transparency = 50;
+        st.border_style.color = BorderColor::Accent;
+        assert_eq!(paint(&st, false), Some(accent.with_alpha(128).into()));
+        st.border_style.color = BorderColor::Fence;
+        assert_eq!(paint(&st, false), Some(bg.with_alpha(128).into()));
+        st.border_style.hover = BorderHover::Color;
+        let hover = st.border_style.hover_tint.to_rgba();
+        assert_eq!(paint(&st, true), Some(hover.into()));
+        assert_eq!(paint(&st, false), Some(bg.with_alpha(128).into()));
+        st.border_style.hover = BorderHover::Only;
+        assert_eq!(paint(&st, false), None);
+        assert!(paint(&st, true).is_some());
+        st.border = false;
+        assert_eq!(paint(&st, true), None);
     }
 
     #[test]

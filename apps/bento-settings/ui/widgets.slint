@@ -1,7 +1,7 @@
 // Building blocks of the pages: cards, headers, navigation items, the
 // shortcut recorder and the fence preview.
 
-import { Theme, Cfg, ColorUtil, FontItem } from "globals.slint";
+import { Theme, Cfg, ColorUtil, FontItem, Style } from "globals.slint";
 import { ScrollView, LineEdit, ListView, Button } from "std-widgets.slint";
 
 /// MDL2 glyph.
@@ -434,21 +434,22 @@ export component FontPicker inherits Rectangle {
     }
 }
 
-/// Fence drawn over a sample wallpaper, for the Appearance page.
+/// Fence drawn over a sample wallpaper, for the Appearance page. The fence
+/// itself is a picture made by the drawing code of the desktop.
 export component FencePreview inherits Rectangle {
-    in property <color> fill;
-    in property <color> text-color;
-    in property <color> title-fill: #00000026;
-    in property <string> title;
-    in property <string> font;
-    in property <int> title-mode;
-    in property <length> title-size;
-    in property <bool> bold;
-    /// 0 left, 1 center, 2 right.
-    in property <int> title-align;
-    in property <length> radius;
-    in property <bool> border;
-    in property <bool> blur;
+    private property <float> scale: 1px / 1phx;
+    function use-scale() {
+        if (Style.preview-scale != root.scale) {
+            Style.preview-scale = root.scale;
+            Style.preview-changed();
+        }
+    }
+    init => {
+        root.use-scale();
+    }
+    changed scale => {
+        root.use-scale();
+    }
     height: 230px;
     border-radius: 8px;
     clip: true;
@@ -471,65 +472,54 @@ export component FencePreview inherits Rectangle {
         background: #00000030;
     }
 
-    fence := Rectangle {
+    Rectangle {
         x: (parent.width - self.width) / 2;
         y: 28px;
-        width: min(parent.width - 48px, 380px);
-        height: 172px;
-        border-radius: root.radius;
-        background: root.fill;
-        border-width: root.border ? 1px : 0;
-        border-color: #ffffff38;
-        clip: true;
-        if root.blur: Rectangle {
-            background: #ffffff0a;
+        width: Style.preview-width;
+        height: Style.preview-height;
+        Image {
+            width: 100%;
+            height: 100%;
+            source: Style.preview-image;
         }
-        VerticalLayout {
-            if root.title-mode != 0: Rectangle {
-                height: 32px;
-                background: root.title-fill;
+
+        // Below the title, as on the desktop.
+        HorizontalLayout {
+            y: 32px;
+            height: parent.height - 32px;
+            padding: 14px;
+            spacing: 18px;
+            alignment: center;
+            for i in 4: VerticalLayout {
+                spacing: 6px;
+                alignment: start;
+                Rectangle {
+                    width: 44px;
+                    height: 44px;
+                    border-radius: 8px;
+                    background: i == 0 ? #f2c94c : i == 1 ? #56ccf2 : i == 2 ? #6fcf97 : #eb5757;
+                    Rectangle {
+                        x: 8px;
+                        y: 8px;
+                        width: 28px;
+                        height: 6px;
+                        border-radius: 3px;
+                        background: #ffffff90;
+                    }
+                }
                 Text {
-                    x: 10px;
-                    width: parent.width - 20px;
-                    text: root.title;
-                    color: root.text-color;
-                    font-family: root.font;
-                    font-size: root.title-size;
-                    font-weight: root.bold ? 700 : 400;
-                    overflow: elide;
-                    horizontal-alignment: root.title-align == 1 ? TextHorizontalAlignment.center : root.title-align == 2 ? TextHorizontalAlignment.right : TextHorizontalAlignment.left;
-                    vertical-alignment: center;
-                    opacity: root.title-mode == 1 ? 0.55 : 1;
+                    text: i == 0 ? "Notes" : i == 1 ? "Photos" : i == 2 ? "Projets" : "Jeux";
+                    color: #ffffff;
+                    font-size: 12px;
+                    horizontal-alignment: center;
                 }
             }
-            HorizontalLayout {
-                padding: 14px;
-                spacing: 18px;
-                alignment: center;
-                for i in 4: VerticalLayout {
-                    spacing: 6px;
-                    alignment: start;
-                    Rectangle {
-                        width: 44px;
-                        height: 44px;
-                        border-radius: 8px;
-                        background: i == 0 ? #f2c94c : i == 1 ? #56ccf2 : i == 2 ? #6fcf97 : #eb5757;
-                        Rectangle {
-                            x: 8px;
-                            y: 8px;
-                            width: 28px;
-                            height: 6px;
-                            border-radius: 3px;
-                            background: #ffffff90;
-                        }
-                    }
-                    Text {
-                        text: i == 0 ? "Notes" : i == 1 ? "Photos" : i == 2 ? "Projets" : "Jeux";
-                        color: #ffffff;
-                        font-size: 12px;
-                        horizontal-alignment: center;
-                    }
-                }
+        }
+
+        TouchArea {
+            changed has-hover => {
+                Style.preview-hovered = self.has-hover;
+                Style.preview-changed();
             }
         }
     }

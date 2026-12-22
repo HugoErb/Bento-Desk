@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::color::{Rgba, Tint};
 use crate::geometry::{Point, Rect};
+use crate::outline::Corners;
 
 /// Identity of a desktop item: its absolute parsing name, for example
 /// `C:\Users\me\Desktop\notes.txt` or `::{645FF040-5081-101B-9F08-00AA002F954E}`.
@@ -56,6 +57,179 @@ pub enum BackdropEffect {
     Blur,
 }
 
+/// Corner radii in DIP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CornerRadii {
+    pub top_left: u8,
+    pub top_right: u8,
+    pub bottom_right: u8,
+    pub bottom_left: u8,
+}
+
+impl CornerRadii {
+    /// Largest radius offered.
+    pub const MAX: u8 = 32;
+
+    pub fn uniform(radius: u8) -> CornerRadii {
+        CornerRadii {
+            top_left: radius,
+            top_right: radius,
+            bottom_right: radius,
+            bottom_left: radius,
+        }
+    }
+
+    /// Radii in pixels, for [`crate::outline`].
+    pub fn to_px(self, scale: f32) -> Corners {
+        Corners(
+            [
+                self.top_left,
+                self.top_right,
+                self.bottom_right,
+                self.bottom_left,
+            ]
+            .map(|r| f32::from(r.min(CornerRadii::MAX)) * scale),
+        )
+    }
+}
+
+/// How the border line is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BorderLine {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+}
+
+/// Sides that have a border.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BorderSides {
+    pub top: bool,
+    pub right: bool,
+    pub bottom: bool,
+    pub left: bool,
+}
+
+impl Default for BorderSides {
+    fn default() -> Self {
+        Self {
+            top: true,
+            right: true,
+            bottom: true,
+            left: true,
+        }
+    }
+}
+
+impl BorderSides {
+    /// Clockwise from the top.
+    pub fn to_array(self) -> [bool; 4] {
+        [self.top, self.right, self.bottom, self.left]
+    }
+
+    pub fn all(self) -> bool {
+        self.to_array() == [true; 4]
+    }
+}
+
+/// Where the border color comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BorderColor {
+    /// Thin light or dark line, depending on the fence color.
+    #[default]
+    Auto,
+    /// Windows accent color.
+    Accent,
+    /// Color of the fence, without its transparency.
+    Fence,
+    /// [`BorderStyle::tint`].
+    Custom,
+}
+
+/// Second color of the border.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BorderGradient {
+    pub tint: Tint,
+    /// Direction in degrees: 0 = left to right, 90 = top to bottom.
+    pub angle: u16,
+}
+
+/// Border while the mouse is over the fence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BorderHover {
+    #[default]
+    Same,
+    /// The border shows only then.
+    Only,
+    /// It takes [`BorderStyle::hover_tint`].
+    Color,
+}
+
+/// Details of the border of a fence. Sizes in DIP.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BorderStyle {
+    pub width: u8,
+    pub line: BorderLine,
+    pub sides: BorderSides,
+    pub color: BorderColor,
+    /// Custom color. Its transparency also applies to the accent and fence
+    /// colors.
+    pub tint: Tint,
+    pub gradient: Option<BorderGradient>,
+    pub hover: BorderHover,
+    pub hover_tint: Tint,
+    /// How far the inner glow reaches, 0 = none.
+    pub glow_size: u8,
+    /// Opacity of the glow next to the border, in percent.
+    pub glow_strength: u8,
+    /// Thickness of the line under the title, 0 = none.
+    pub title_line: u8,
+}
+
+impl BorderStyle {
+    /// A thicker line would cover the icons and take their clicks: it is
+    /// the padding of a fence and the width of its resize ring.
+    pub const MAX_WIDTH: u8 = 6;
+    pub const MAX_GLOW: u8 = 32;
+    pub const MAX_TITLE_LINE: u8 = 4;
+}
+
+impl Default for BorderStyle {
+    fn default() -> Self {
+        let blue = Tint {
+            hue: 207,
+            saturation: 100,
+            intensity: 50,
+            transparency: 0,
+        };
+        Self {
+            width: 1,
+            line: BorderLine::Solid,
+            sides: BorderSides::default(),
+            color: BorderColor::Auto,
+            tint: blue,
+            gradient: None,
+            hover: BorderHover::Same,
+            hover_tint: Tint {
+                intensity: 70,
+                ..blue
+            },
+            glow_size: 0,
+            glow_strength: 50,
+            title_line: 0,
+        }
+    }
+}
+
 /// Visual style of a fence (or of one tab of a fence).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -77,7 +251,10 @@ pub struct FenceStyle {
     pub title_background: Option<Tint>,
     /// Corner radius in DIP.
     pub corner_radius: u8,
+    /// One radius per corner, instead of `corner_radius`.
+    pub corners: Option<CornerRadii>,
     pub border: bool,
+    pub border_style: BorderStyle,
 }
 
 impl Default for FenceStyle {
@@ -94,7 +271,9 @@ impl Default for FenceStyle {
             title_color: None,
             title_background: None,
             corner_radius: 8,
+            corners: None,
             border: true,
+            border_style: BorderStyle::default(),
         }
     }
 }
@@ -104,6 +283,12 @@ impl FenceStyle {
     pub fn title_band(&self) -> Rgba {
         self.title_background
             .map_or(Rgba::new(0, 0, 0, 0x26), Tint::to_rgba)
+    }
+
+    /// Radius of each corner.
+    pub fn corner_radii(&self) -> CornerRadii {
+        self.corners
+            .unwrap_or_else(|| CornerRadii::uniform(self.corner_radius))
     }
 }
 
@@ -472,6 +657,46 @@ mod tests {
         let old: FenceStyle = serde_json::from_str(r#"{"title_bold":true}"#).unwrap();
         assert_eq!(old.title_background, None);
         assert_eq!(old.title_align, TitleAlign::Left);
+    }
+
+    #[test]
+    fn border_of_older_files_and_round_trip() {
+        // Written before the border had settings.
+        let old: FenceStyle =
+            serde_json::from_str(r#"{"corner_radius":3,"border":false}"#).unwrap();
+        assert!(!old.border);
+        assert_eq!(old.border_style, BorderStyle::default());
+        assert_eq!(old.corner_radii(), CornerRadii::uniform(3));
+        let st = FenceStyle {
+            corners: Some(CornerRadii {
+                top_left: 12,
+                ..CornerRadii::default()
+            }),
+            border_style: BorderStyle {
+                width: 4,
+                line: BorderLine::Dotted,
+                sides: BorderSides {
+                    left: false,
+                    ..BorderSides::default()
+                },
+                color: BorderColor::Accent,
+                gradient: Some(BorderGradient {
+                    angle: 90,
+                    ..BorderGradient::default()
+                }),
+                hover: BorderHover::Only,
+                glow_size: 10,
+                ..BorderStyle::default()
+            },
+            ..FenceStyle::default()
+        };
+        let json = serde_json::to_string(&st).unwrap();
+        assert_eq!(serde_json::from_str::<FenceStyle>(&json).unwrap(), st);
+        assert_eq!(st.corner_radii().to_px(2.0).0, [24.0, 0.0, 0.0, 0.0]);
+        assert!(!st.border_style.sides.all());
+        // A side left out of a hand-edited file is drawn.
+        let s: BorderSides = serde_json::from_str(r#"{"top":false}"#).unwrap();
+        assert_eq!(s.to_array(), [false, true, true, true]);
     }
 
     #[test]

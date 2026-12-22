@@ -9,7 +9,7 @@ use bento_core::geometry::{Point, Rect};
 use bento_core::grid::FrameMetrics;
 use bento_core::i18n::Msg;
 use bento_core::model::{Fence, TitleAlign, ViewMode};
-use bento_render::fence::title_color;
+use bento_render::fence::{border_paint, draw_border, fence_corners, title_color};
 use bento_render::overlay::draw_peek_background;
 use bento_render::portal::{Entry, EntryLayout, draw_entries, layout};
 use bento_win::Hwnd;
@@ -159,6 +159,7 @@ impl App {
         let dim = self.config.peek.dim;
         let hint = Msg::PeekHint.text(self.lang);
         let gfx = &self.gfx;
+        let accent = self.theme.accent;
         if peek.surface.as_ref().map(Surface::size) != Some((w, h)) {
             peek.surface = Surface::new(gfx, w, h).ok();
         }
@@ -178,7 +179,7 @@ impl App {
                 // Backdrop drawn in a translated way: offset all coordinates.
                 let r = RectF::from(f.rect);
                 let tint = opaque.tint.to_rgba();
-                c.fill_round_rect(r, f32::from(opaque.corner_radius) * sc, tint);
+                c.fill_shape(r, &fence_corners(&opaque, r, dpi), tint);
                 let fg = title_color(&opaque, tint);
                 let mut st =
                     TextStyle::new(&opaque.title_font, f32::from(opaque.title_size) * sc, fg);
@@ -216,6 +217,9 @@ impl App {
                     None,
                     body,
                 );
+                if let Some(paint) = border_paint(&opaque, tint, accent, false, r) {
+                    draw_border(c, r, &opaque, dpi, paint);
+                }
                 c.pop_clip();
             }
         });

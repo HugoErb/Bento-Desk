@@ -15,6 +15,7 @@ pub mod image;
 pub mod ipc;
 pub mod items;
 pub mod model;
+pub mod outline;
 pub mod rules;
 pub mod settings;
 pub mod snap;

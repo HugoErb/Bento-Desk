@@ -204,14 +204,107 @@ msgstr "Blanc"
 msgid "Black"
 msgstr "Noir"
 
-msgid "Shape"
-msgstr "Forme"
-
 msgid "Corner radius"
 msgstr "Arrondi des coins"
 
 msgid "Border"
 msgstr "Bordure"
+
+msgid "Show the border"
+msgstr "Afficher la bordure"
+
+msgid "Thickness"
+msgstr "Épaisseur"
+
+msgid "Line style"
+msgstr "Style de trait"
+
+msgid "Solid"
+msgstr "Plein"
+
+msgid "Dashes"
+msgstr "Tirets"
+
+msgid "Dots"
+msgstr "Pointillés"
+
+msgid "Double"
+msgstr "Double"
+
+msgid "Sides"
+msgstr "Côtés"
+
+msgid "Top"
+msgstr "Haut"
+
+msgid "Bottom"
+msgstr "Bas"
+
+msgid "Border color"
+msgstr "Couleur de la bordure"
+
+msgid "Automatic: a thin light or dark line, depending on the Bento color."
+msgstr "Automatique : un filet discret, clair ou sombre selon la couleur du Bento."
+
+msgid "Windows accent color"
+msgstr "Couleur d'accentuation de Windows"
+
+msgid "Bento color"
+msgstr "Couleur du Bento"
+
+msgid "Gradient"
+msgstr "Dégradé"
+
+msgid "The border goes from its color to a second one."
+msgstr "La bordure passe de sa couleur à une seconde."
+
+msgid "Gradient angle"
+msgstr "Angle du dégradé"
+
+msgid "When the mouse is over the Bento"
+msgstr "Quand la souris est sur le Bento"
+
+msgid "Same border"
+msgstr "Même bordure"
+
+msgid "Border visible only then"
+msgstr "Bordure visible seulement là"
+
+msgid "Another color"
+msgstr "Autre couleur"
+
+msgid "Inner glow"
+msgstr "Lueur intérieure"
+
+msgid "Fades from the border towards the inside, 0 = none."
+msgstr "S'estompe de la bordure vers l'intérieur, 0 = aucune."
+
+msgid "Glow strength"
+msgstr "Intensité de la lueur"
+
+msgid "Line under the title"
+msgstr "Ligne sous le titre"
+
+msgid "In the color of the border, 0 = none."
+msgstr "De la couleur de la bordure, 0 = aucune."
+
+msgid "Corners"
+msgstr "Coins"
+
+msgid "Set each corner"
+msgstr "Régler chaque coin"
+
+msgid "Top left corner"
+msgstr "Coin en haut à gauche"
+
+msgid "Top right corner"
+msgstr "Coin en haut à droite"
+
+msgid "Bottom right corner"
+msgstr "Coin en bas à droite"
+
+msgid "Bottom left corner"
+msgstr "Coin en bas à gauche"
 
 msgid "Apply this style to every Bento"
 msgstr "Appliquer ce style à tous les Bentos"

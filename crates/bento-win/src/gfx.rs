@@ -13,16 +13,24 @@ use std::ffi::c_void;
 use bento_core::color::Rgba;
 use bento_core::geometry::{Point, Rect};
 use bento_core::image::Image;
+use bento_core::outline::{Contour, Corners, Segment, fit_dashes, outline};
 use windows::Win32::Foundation::{COLORREF, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+    D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ARC_SEGMENT, D2D1_ARC_SIZE_SMALL,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_FLAT,
+    D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_GAMMA_2_2,
+    D2D1_LINE_JOIN_MITER, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_SWEEP_DIRECTION_CLOCKWISE,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget,
+    ID2D1Factory, ID2D1PathGeometry, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -84,6 +92,11 @@ impl RectF {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
+    /// `[left, top, right, bottom]`, for [`bento_core::outline`].
+    pub fn to_array(&self) -> [f32; 4] {
+        [self.left, self.top, self.right, self.bottom]
+    }
+
     fn d2d(&self) -> D2D_RECT_F {
         D2D_RECT_F {
             left: self.left,
@@ -103,6 +116,64 @@ impl From<Rect> for RectF {
 fn color(c: Rgba) -> D2D1_COLOR_F {
     let [r, g, b, a] = c.to_f32();
     D2D1_COLOR_F { r, g, b, a }
+}
+
+/// Color of a fill or of a line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Paint {
+    Solid(Rgba),
+    /// From one color at `start` to another at `end`.
+    Linear {
+        start: (f32, f32),
+        end: (f32, f32),
+        from: Rgba,
+        to: Rgba,
+    },
+}
+
+impl From<Rgba> for Paint {
+    fn from(c: Rgba) -> Paint {
+        Paint::Solid(c)
+    }
+}
+
+impl Paint {
+    /// The same paint with its opacity multiplied by `k`.
+    pub fn faded(self, k: f32) -> Paint {
+        let fade = |c: Rgba| c.with_alpha((f32::from(c.a) * k).round().clamp(0.0, 255.0) as u8);
+        match self {
+            Paint::Solid(c) => Paint::Solid(fade(c)),
+            Paint::Linear {
+                start,
+                end,
+                from,
+                to,
+            } => Paint::Linear {
+                start,
+                end,
+                from: fade(from),
+                to: fade(to),
+            },
+        }
+    }
+}
+
+/// Pattern of a line, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Dash {
+    Solid,
+    Dashes {
+        dash: f32,
+        gap: f32,
+    },
+    /// Round dots, `step` pixels between two centers.
+    Dots {
+        step: f32,
+    },
+}
+
+fn vec2(p: (f32, f32)) -> Vector2 {
+    Vector2 { X: p.0, Y: p.1 }
 }
 
 /// Horizontal text alignment.
@@ -312,6 +383,71 @@ impl Gfx {
         }
         self.formats.borrow_mut().insert(key, f.clone());
         Ok(f)
+    }
+
+    /// Path of contours, to fill or only to stroke.
+    fn path(&self, contours: &[Contour], filled: bool) -> Result<ID2D1PathGeometry> {
+        // SAFETY: the sink is used and closed here, with balanced figures
+        // and finite coordinates.
+        unsafe {
+            let path = self.d2d.CreatePathGeometry().ctx("CreatePathGeometry")?;
+            let sink = path.Open().ctx("ID2D1PathGeometry::Open")?;
+            for c in contours {
+                sink.BeginFigure(
+                    vec2(c.start),
+                    if filled {
+                        D2D1_FIGURE_BEGIN_FILLED
+                    } else {
+                        D2D1_FIGURE_BEGIN_HOLLOW
+                    },
+                );
+                for s in &c.segments {
+                    match *s {
+                        Segment::Line(to) => sink.AddLine(vec2(to)),
+                        Segment::Arc { to, radius, .. } => sink.AddArc(&D2D1_ARC_SEGMENT {
+                            point: vec2(to),
+                            size: D2D_SIZE_F {
+                                width: radius,
+                                height: radius,
+                            },
+                            rotationAngle: 0.0,
+                            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                            arcSize: D2D1_ARC_SIZE_SMALL,
+                        }),
+                    }
+                }
+                sink.EndFigure(if c.closed {
+                    D2D1_FIGURE_END_CLOSED
+                } else {
+                    D2D1_FIGURE_END_OPEN
+                });
+            }
+            sink.Close().ctx("ID2D1GeometrySink::Close")?;
+            Ok(path)
+        }
+    }
+
+    /// Stroke style of a dashed contour, `None` for a solid line.
+    fn dash_style(&self, dash: Dash, c: &Contour, width: f32) -> Option<ID2D1StrokeStyle> {
+        let (on, off, cap) = match dash {
+            Dash::Solid => return None,
+            Dash::Dashes { dash, gap } => (dash, gap, D2D1_CAP_STYLE_FLAT),
+            Dash::Dots { step } => (0.0, step, D2D1_CAP_STYLE_ROUND),
+        };
+        let (on, off) = fit_dashes(c.length(), on, off, c.closed);
+        let props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: cap,
+            endCap: cap,
+            dashCap: cap,
+            lineJoin: D2D1_LINE_JOIN_MITER,
+            miterLimit: 10.0,
+            dashStyle: D2D1_DASH_STYLE_CUSTOM,
+            dashOffset: 0.0,
+        };
+        // Lengths are given in line widths.
+        let lengths = [on / width, off / width];
+        // SAFETY: valid properties and dash array, copied by Direct2D.
+        unsafe { self.d2d.CreateStrokeStyle(&props, Some(&lengths)) }.ok()
     }
 
     /// Width and height of a text laid out within `max_width`.
@@ -541,6 +677,11 @@ impl Drop for Surface {
     }
 }
 
+/// Closed contour of a rectangle, to fill it.
+fn shape(r: RectF, corners: &Corners) -> Vec<Contour> {
+    outline(r.to_array(), corners, [true; 4], 0.0)
+}
+
 /// Drawing operations on a surface during `Surface::draw`.
 pub struct Canvas<'a> {
     rt: &'a ID2D1DCRenderTarget,
@@ -552,12 +693,46 @@ impl Canvas<'_> {
         self.gfx
     }
 
-    fn brush(&self, c: Rgba) -> Option<windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush> {
-        // SAFETY: valid color pointer.
-        unsafe { self.rt.CreateSolidColorBrush(&color(c), None) }.ok()
+    fn brush(&self, paint: impl Into<Paint>) -> Option<ID2D1Brush> {
+        match paint.into() {
+            Paint::Solid(c) => {
+                // SAFETY: valid color pointer.
+                let b = unsafe { self.rt.CreateSolidColorBrush(&color(c), None) }.ok()?;
+                Some(b.into())
+            }
+            Paint::Linear {
+                start,
+                end,
+                from,
+                to,
+            } => {
+                let stops = [(0.0, from), (1.0, to)].map(|(position, c)| D2D1_GRADIENT_STOP {
+                    position,
+                    color: color(c),
+                });
+                let axis = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: vec2(start),
+                    endPoint: vec2(end),
+                };
+                // SAFETY: the stops and the axis are copied by Direct2D.
+                let b = unsafe {
+                    let stops = self
+                        .rt
+                        .CreateGradientStopCollection(
+                            &stops,
+                            D2D1_GAMMA_2_2,
+                            D2D1_EXTEND_MODE_CLAMP,
+                        )
+                        .ok()?;
+                    self.rt.CreateLinearGradientBrush(&axis, None, &stops)
+                }
+                .ok()?;
+                Some(b.into())
+            }
+        }
     }
 
-    pub fn fill_rect(&mut self, r: RectF, c: Rgba) {
+    pub fn fill_rect(&mut self, r: RectF, c: impl Into<Paint>) {
         if let Some(b) = self.brush(c) {
             // SAFETY: valid rect and brush.
             unsafe { self.rt.FillRectangle(&r.d2d(), &b) };
@@ -585,6 +760,57 @@ impl Canvas<'_> {
             };
             // SAFETY: valid rounded rect and brush, default stroke style.
             unsafe { self.rt.DrawRoundedRectangle(&rr, &b, width, None) };
+        }
+    }
+
+    /// Fills a rectangle whose corners may differ.
+    pub fn fill_shape(&mut self, r: RectF, corners: &Corners, c: Rgba) {
+        let corners = corners.fit(r.width(), r.height());
+        if let Some(radius) = corners.common() {
+            self.fill_round_rect(r, radius, c);
+        } else if let Some(b) = self.brush(c)
+            && let Ok(path) = self.gfx.path(&shape(r, &corners), true)
+        {
+            // SAFETY: valid closed geometry and brush.
+            unsafe { self.rt.FillGeometry(&path, &b, None) };
+        }
+    }
+
+    /// Draws the chosen `sides` (clockwise from the top) of a rectangle
+    /// whose corners may differ. `r` and `corners` follow the middle of the
+    /// line.
+    pub fn stroke_shape(
+        &mut self,
+        r: RectF,
+        corners: &Corners,
+        sides: [bool; 4],
+        width: f32,
+        dash: Dash,
+        paint: Paint,
+    ) {
+        if r.width() <= 0.0 || r.height() <= 0.0 || width <= 0.0 {
+            return;
+        }
+        let Some(b) = self.brush(paint) else { return };
+        let corners = corners.fit(r.width(), r.height());
+        if let (Some(radius), Dash::Solid, [true, true, true, true]) =
+            (corners.common(), dash, sides)
+        {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r.d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            // SAFETY: valid rounded rect and brush, default stroke style.
+            unsafe { self.rt.DrawRoundedRectangle(&rr, &b, width, None) };
+            return;
+        }
+        for c in outline(r.to_array(), &corners, sides, width / 2.0) {
+            let style = self.gfx.dash_style(dash, &c, width);
+            if let Ok(path) = self.gfx.path(std::slice::from_ref(&c), false) {
+                // SAFETY: valid geometry, brush and optional stroke style.
+                unsafe { self.rt.DrawGeometry(&path, &b, width, style.as_ref()) };
+            }
         }
     }
 
@@ -681,12 +907,12 @@ impl Canvas<'_> {
         }
     }
 
-    /// Fills a rounded rectangle with an image stretched over `image_rect`
-    /// (keeps rounded corners, unlike [`Canvas::image`]).
-    pub fn fill_round_rect_image(
+    /// Fills a rectangle whose corners may differ with an image stretched
+    /// over `image_rect` (keeps rounded corners, unlike [`Canvas::image`]).
+    pub fn fill_shape_image(
         &mut self,
         r: RectF,
-        radius: f32,
+        corners: &Corners,
         img: &Image,
         image_rect: RectF,
         opacity: f32,
@@ -730,16 +956,23 @@ impl Canvas<'_> {
             M31: image_rect.left,
             M32: image_rect.top,
         };
-        let rr = D2D1_ROUNDED_RECT {
-            rect: r.d2d(),
-            radiusX: radius,
-            radiusY: radius,
-        };
-        // SAFETY: valid brush, matrix and geometry.
+        // SAFETY: valid brush and matrix.
         unsafe {
             brush.SetTransform(&m);
             brush.SetOpacity(opacity.clamp(0.0, 1.0));
-            self.rt.FillRoundedRectangle(&rr, &brush);
+        }
+        let corners = corners.fit(r.width(), r.height());
+        if let Some(radius) = corners.common() {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: r.d2d(),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            // SAFETY: valid rounded rect and brush.
+            unsafe { self.rt.FillRoundedRectangle(&rr, &brush) };
+        } else if let Ok(path) = self.gfx.path(&shape(r, &corners), true) {
+            // SAFETY: valid closed geometry and brush.
+            unsafe { self.rt.FillGeometry(&path, &brush, None) };
         }
     }
 

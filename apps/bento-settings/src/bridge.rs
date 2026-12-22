@@ -4,7 +4,7 @@
 //! resident app is told to reload them. Changes to one fence go through
 //! IPC commands, because the resident app owns `state.json`.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -13,17 +13,24 @@ use bento_core::color::{Rgba, Tint};
 use bento_core::display::{MonitorInfo, display_key};
 use bento_core::hotkey::Hotkey;
 use bento_core::i18n::{Lang, LangPref};
+use bento_core::image::Image;
 use bento_core::ipc::{COPYDATA_KIND, DAEMON_CLASS, IpcCmd};
 use bento_core::items::{ItemInfo, ItemKind};
 use bento_core::model::{
-    BackdropEffect, DesktopState, Fence, FenceId, FenceStyle, Layout, Snapshot, TitleAlign,
-    TitleMode, ViewMode,
+    BackdropEffect, BorderColor, BorderGradient, BorderHover, BorderLine, BorderSides, CornerRadii,
+    DesktopState, Fence, FenceId, FenceStyle, Layout, Snapshot, TitleAlign, TitleMode, ViewMode,
 };
 use bento_core::rules::{Condition, DateField, DateOp, Rule, TextOp};
 use bento_core::settings::{AppConfig, LogLevel, OpenTrigger};
-use bento_win::gfx::FontFamily;
+use bento_render::fence::{
+    BackdropView, FrameLayout, FrameView, TabView, draw_backdrop, draw_frame,
+};
+use bento_win::gfx::{FontFamily, Gfx, RectF, Surface};
 use bento_win::window::Hwnd;
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use slint::{
+    ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode,
+    VecModel, Weak,
+};
 
 use crate::text::T;
 use crate::{
@@ -50,6 +57,8 @@ pub struct Ctl {
     snapshots: Vec<Snapshot>,
     /// Installed font families, read on the first use of the font list.
     fonts: Option<Vec<FontFamily>>,
+    /// Drawing of the preview, created on first use.
+    gfx: OnceCell<Option<Gfx>>,
     save_timer: Timer,
     style_timer: Timer,
     toast_timer: Timer,
@@ -76,6 +85,7 @@ impl Ctl {
             toast_timer: Timer::default(),
             test_timer: Timer::default(),
             refresh_timer: Timer::default(),
+            gfx: OnceCell::new(),
         }
     }
 
@@ -465,10 +475,6 @@ fn target_style(ctl: &Ctl, ui: &MainWindow) -> (FenceStyle, bool) {
     }
 }
 
-fn luminance(c: Rgba) -> u32 {
-    (u32::from(c.r) * 299 + u32::from(c.g) * 587 + u32::from(c.b) * 114) / 1000
-}
-
 fn to_color(c: Rgba) -> slint::Color {
     slint::Color::from_argb_u8(c.a, c.r, c.g, c.b)
 }
@@ -504,6 +510,140 @@ fn default_title_background(st: &FenceStyle) -> Tint {
         transparency: st.tint.transparency.saturating_sub(10),
         ..st.tint
     }
+}
+
+/// Default second color of a gradient: a neighbour of the border color.
+fn default_gradient(st: &FenceStyle) -> BorderGradient {
+    let t = st.border_style.tint;
+    BorderGradient {
+        tint: Tint {
+            hue: (t.hue + 90) % 360,
+            ..t
+        },
+        angle: 45,
+    }
+}
+
+const LINES: [BorderLine; 4] = [
+    BorderLine::Solid,
+    BorderLine::Dashed,
+    BorderLine::Dotted,
+    BorderLine::Double,
+];
+const COLORS: [BorderColor; 4] = [
+    BorderColor::Auto,
+    BorderColor::Accent,
+    BorderColor::Fence,
+    BorderColor::Custom,
+];
+const HOVERS: [BorderHover; 3] = [BorderHover::Same, BorderHover::Only, BorderHover::Color];
+
+/// Index of a choice in the list shown.
+fn choice_index<C: PartialEq>(all: &[C], c: &C) -> i32 {
+    all.iter().position(|x| x == c).unwrap_or(0) as i32
+}
+
+/// Choice at an index of the list shown, the first one if out of range.
+fn choice<C: Copy + Default>(all: &[C], i: i32) -> C {
+    usize::try_from(i)
+        .ok()
+        .and_then(|i| all.get(i).copied())
+        .unwrap_or_default()
+}
+
+/// Tint from the picker values (hue in degrees, percentages).
+fn tint(hue: f32, saturation: f32, lightness: f32, transparency: f32) -> Tint {
+    Tint {
+        hue: (hue.round() as u16).min(359),
+        saturation: clamp_u8(saturation).min(100),
+        intensity: clamp_u8(lightness).min(100),
+        transparency: clamp_u8(transparency).min(100),
+    }
+}
+
+fn push_border(s: &Style<'_>, st: &FenceStyle) {
+    s.set_corner_radius(f32::from(st.corner_radius));
+    s.set_each_corner(st.corners.is_some());
+    let c = st.corner_radii();
+    s.set_corner_top_left(f32::from(c.top_left));
+    s.set_corner_top_right(f32::from(c.top_right));
+    s.set_corner_bottom_right(f32::from(c.bottom_right));
+    s.set_corner_bottom_left(f32::from(c.bottom_left));
+    let b = &st.border_style;
+    s.set_border(st.border);
+    s.set_border_thickness(f32::from(b.width));
+    s.set_border_line(choice_index(&LINES, &b.line));
+    s.set_border_top(b.sides.top);
+    s.set_border_right(b.sides.right);
+    s.set_border_bottom(b.sides.bottom);
+    s.set_border_left(b.sides.left);
+    s.set_border_source(choice_index(&COLORS, &b.color));
+    s.set_border_hue(f32::from(b.tint.hue));
+    s.set_border_saturation(f32::from(b.tint.saturation));
+    s.set_border_lightness(f32::from(b.tint.intensity));
+    s.set_border_transparency(f32::from(b.tint.transparency));
+    s.set_gradient(b.gradient.is_some());
+    let g = b.gradient.unwrap_or_else(|| default_gradient(st));
+    s.set_gradient_hue(f32::from(g.tint.hue));
+    s.set_gradient_saturation(f32::from(g.tint.saturation));
+    s.set_gradient_lightness(f32::from(g.tint.intensity));
+    s.set_gradient_transparency(f32::from(g.tint.transparency));
+    s.set_gradient_angle(f32::from(g.angle));
+    s.set_border_hover(choice_index(&HOVERS, &b.hover));
+    s.set_hover_hue(f32::from(b.hover_tint.hue));
+    s.set_hover_saturation(f32::from(b.hover_tint.saturation));
+    s.set_hover_lightness(f32::from(b.hover_tint.intensity));
+    s.set_hover_transparency(f32::from(b.hover_tint.transparency));
+    s.set_glow_size(f32::from(b.glow_size));
+    s.set_glow_strength(f32::from(b.glow_strength));
+    s.set_title_line(f32::from(b.title_line));
+}
+
+fn pull_border(s: &Style<'_>, st: &mut FenceStyle) {
+    let radius = |v: f32| clamp_u8(v).min(CornerRadii::MAX);
+    st.corner_radius = radius(s.get_corner_radius());
+    st.corners = s.get_each_corner().then(|| CornerRadii {
+        top_left: radius(s.get_corner_top_left()),
+        top_right: radius(s.get_corner_top_right()),
+        bottom_right: radius(s.get_corner_bottom_right()),
+        bottom_left: radius(s.get_corner_bottom_left()),
+    });
+    st.border = s.get_border();
+    let b = &mut st.border_style;
+    b.width = clamp_u8(s.get_border_thickness());
+    b.line = choice(&LINES, s.get_border_line());
+    b.sides = BorderSides {
+        top: s.get_border_top(),
+        right: s.get_border_right(),
+        bottom: s.get_border_bottom(),
+        left: s.get_border_left(),
+    };
+    b.color = choice(&COLORS, s.get_border_source());
+    b.tint = tint(
+        s.get_border_hue(),
+        s.get_border_saturation(),
+        s.get_border_lightness(),
+        s.get_border_transparency(),
+    );
+    b.gradient = s.get_gradient().then(|| BorderGradient {
+        tint: tint(
+            s.get_gradient_hue(),
+            s.get_gradient_saturation(),
+            s.get_gradient_lightness(),
+            s.get_gradient_transparency(),
+        ),
+        angle: (s.get_gradient_angle().round() as u16).min(360),
+    });
+    b.hover = choice(&HOVERS, s.get_border_hover());
+    b.hover_tint = tint(
+        s.get_hover_hue(),
+        s.get_hover_saturation(),
+        s.get_hover_lightness(),
+        s.get_hover_transparency(),
+    );
+    b.glow_size = clamp_u8(s.get_glow_size());
+    b.glow_strength = clamp_u8(s.get_glow_strength()).min(100);
+    b.title_line = clamp_u8(s.get_title_line());
 }
 
 fn push_style(ctl: &Ctl, ui: &MainWindow) {
@@ -545,25 +685,19 @@ fn push_style(ctl: &Ctl, ui: &MainWindow) {
     s.set_title_bg_saturation(f32::from(tb.saturation));
     s.set_title_bg_lightness(f32::from(tb.intensity));
     s.set_title_bg_transparency(f32::from(tb.transparency));
-    s.set_corner_radius(f32::from(st.corner_radius));
-    s.set_border(st.border);
-    let title = match target_fence(ctl, ui) {
-        Some(id) => ctl.fence_title(id),
-        None => "Bureau".to_owned(),
-    };
-    s.set_preview_title(title.into());
-    update_preview(ui, &st);
+    push_border(&s, &st);
+    update_preview(ctl, ui, &st);
 }
 
 fn pull_style(ui: &MainWindow, base: &FenceStyle) -> FenceStyle {
     let s = ui.global::<Style>();
     let mut st = base.clone();
-    st.tint = Tint {
-        hue: (s.get_hue().round() as u16).min(359),
-        saturation: clamp_u8(s.get_saturation()).min(100),
-        intensity: clamp_u8(s.get_intensity()).min(100),
-        transparency: clamp_u8(s.get_transparency()).min(100),
-    };
+    st.tint = tint(
+        s.get_hue(),
+        s.get_saturation(),
+        s.get_intensity(),
+        s.get_transparency(),
+    );
     st.effect = if s.get_effect() == 0 {
         BackdropEffect::Solid
     } else {
@@ -604,37 +738,117 @@ fn pull_style(ui: &MainWindow, base: &FenceStyle) -> FenceStyle {
         }
         _ => None,
     };
-    st.title_background = (s.get_title_bg_mode() == 1).then(|| Tint {
-        hue: (s.get_title_bg_hue().round() as u16).min(359),
-        saturation: clamp_u8(s.get_title_bg_saturation()).min(100),
-        intensity: clamp_u8(s.get_title_bg_lightness()).min(100),
-        transparency: clamp_u8(s.get_title_bg_transparency()).min(100),
+    st.title_background = (s.get_title_bg_mode() == 1).then(|| {
+        tint(
+            s.get_title_bg_hue(),
+            s.get_title_bg_saturation(),
+            s.get_title_bg_lightness(),
+            s.get_title_bg_transparency(),
+        )
     });
-    st.corner_radius = clamp_u8(s.get_corner_radius()).min(32);
-    st.border = s.get_border();
+    pull_border(&s, &mut st);
     st
 }
 
-fn update_preview(ui: &MainWindow, st: &FenceStyle) {
-    let s = ui.global::<Style>();
-    let fill = st.tint.to_rgba();
-    s.set_preview_fill(to_color(fill));
-    s.set_preview_title_fill(to_color(st.title_band()));
-    let text = st.title_color.unwrap_or_else(|| {
-        // Contrast against the tint laid over a mid-tone wallpaper, then
-        // the title band laid over both.
-        let a = u32::from(fill.a);
-        let mix = |c: u8| ((u32::from(c) * a + 110 * (255 - a)) / 255) as u8;
-        let body = Rgba::rgb(mix(fill.r), mix(fill.g), mix(fill.b));
-        let band = st.title_band();
-        let seen = body.mix(band.with_alpha(255), f32::from(band.a) / 255.0);
-        if luminance(seen) >= 150 {
-            Rgba::rgb(20, 20, 20)
-        } else {
-            Rgba::rgb(255, 255, 255)
+/// Draws the preview with the code of the desktop.
+fn update_preview(ctl: &Ctl, ui: &MainWindow, st: &FenceStyle) {
+    let gfx = ctl.gfx.get_or_init(|| match Gfx::new() {
+        Ok(g) => Some(g),
+        Err(e) => {
+            eprintln!("preview: {e}");
+            None
         }
     });
-    s.set_preview_text(to_color(text));
+    let Some(gfx) = gfx else { return };
+    let title = match target_fence(ctl, ui) {
+        Some(id) => ctl.fence_title(id),
+        None => "Bureau".to_owned(),
+    };
+    let s = ui.global::<Style>();
+    let accent = bento_render::theme::accent(ctl.config.appearance.use_accent_color);
+    match draw_preview(
+        gfx,
+        st,
+        title,
+        accent,
+        s.get_preview_hovered(),
+        s.get_preview_scale().clamp(1.0, 8.0),
+        (s.get_preview_width(), s.get_preview_height()),
+    ) {
+        Ok(img) => s.set_preview_image(img),
+        Err(e) => eprintln!("preview: {e}"),
+    }
+}
+
+fn draw_preview(
+    gfx: &Gfx,
+    st: &FenceStyle,
+    title: String,
+    accent: Rgba,
+    hovered: bool,
+    scale: f32,
+    size: (f32, f32),
+) -> bento_win::error::Result<slint::Image> {
+    let width = (size.0 * scale).round() as i32;
+    let height = (size.1 * scale).round() as i32;
+    let dpi = (96.0 * scale).round() as u32;
+    // The blurred sample wallpaper: a slightly lighter film is enough.
+    let film = Image {
+        width: 1,
+        height: 1,
+        pixels: vec![10; 4],
+    };
+    let backdrop = BackdropView {
+        width,
+        height,
+        dpi,
+        style: st,
+        tint: None,
+        blur: Some((&film, RectF::xywh(0.0, 0.0, width as f32, height as f32))),
+        highlight: None,
+        hovered,
+        accent,
+    };
+    let frame = FrameView {
+        width,
+        height,
+        dpi,
+        style: st,
+        tabs: vec![TabView {
+            title,
+            color: st.tint.to_rgba(),
+        }],
+        active_tab: 0,
+        title_visible: match st.title_mode {
+            TitleMode::Never => false,
+            TitleMode::Hover => hovered,
+            TitleMode::Always => true,
+        },
+        hovered,
+        rolled_up: false,
+        scroll: None,
+        portal: None,
+        drop_tab: None,
+        accent,
+    };
+    let layout = FrameLayout::new(&frame);
+    let mut surface = Surface::new(gfx, width, height)?;
+    surface.draw(gfx, |c| {
+        draw_backdrop(c, &backdrop);
+        draw_frame(c, &frame, &layout, None);
+    })?;
+    // Premultiplied BGRA to RGBA.
+    let mut rgba = surface.snapshot();
+    for px in rgba.pixels.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Ok(slint::Image::from_rgba8_premultiplied(SharedPixelBuffer::<
+        Rgba8Pixel,
+    >::clone_from_slice(
+        &rgba.pixels,
+        rgba.width,
+        rgba.height,
+    )))
 }
 
 /// Applies the edited style to its target.
@@ -644,13 +858,14 @@ fn style_changed(ctl: &mut Ctl, ui: &MainWindow, weak: Weak<MainWindow>, shared:
     let use_default = ui.global::<Style>().get_use_default();
     match target_fence(ctl, ui) {
         None => {
-            update_preview(ui, &st);
+            update_preview(ctl, ui, &st);
             ctl.config.appearance.default_style = st;
             schedule_save(ctl, weak, shared);
         }
         Some(id) => {
             let style = (!use_default).then_some(st);
             update_preview(
+                ctl,
                 ui,
                 style
                     .as_ref()
@@ -1146,7 +1361,12 @@ pub fn install(ui: &MainWindow, shared: &Shared) {
     on!(Cfg, on_changed, |ui, ctl, weak, sh| {
         let mut c = ctl.config.clone();
         pull_config(&ui, &mut c);
+        let accent_changed =
+            c.appearance.use_accent_color != ctl.config.appearance.use_accent_color;
         ctl.config = c;
+        if accent_changed {
+            update_preview(&ctl, &ui, &target_style(&ctl, &ui).0);
+        }
         schedule_save(&ctl, weak, sh);
     });
     on!(Cfg, on_language_changed, |ui, ctl, weak, sh| {
@@ -1236,6 +1456,9 @@ pub fn install(ui: &MainWindow, shared: &Shared) {
     });
     on!(Style, on_target_changed, |ui, ctl, weak, sh| {
         push_style(&ctl, &ui);
+    });
+    on!(Style, on_preview_changed, |ui, ctl, weak, sh| {
+        update_preview(&ctl, &ui, &target_style(&ctl, &ui).0);
     });
     on!(Style, on_preset, |ui, ctl, weak, sh, i: i32| {
         if let Some((h, s, l)) = usize::try_from(i).ok().and_then(|i| PRESETS.get(i)) {
@@ -1684,6 +1907,21 @@ mod tests {
         let (h, s, l) = rgba_hsl(Rgba::rgb(255, 0, 0));
         assert_eq!((h, s, l), (0.0, 100.0, 50.0));
         assert_eq!(hsl_rgba(h, s, l), Rgba::rgb(255, 0, 0));
+    }
+
+    #[test]
+    fn border_choices_round_trip() {
+        for (i, l) in LINES.iter().enumerate() {
+            assert_eq!(choice(&LINES, choice_index(&LINES, l)), *l);
+            assert_eq!(choice_index(&LINES, l), i as i32);
+        }
+        assert_eq!(choice(&COLORS, 3), BorderColor::Custom);
+        assert_eq!(choice(&HOVERS, 1), BorderHover::Only);
+        assert_eq!(choice(&HOVERS, -1), BorderHover::Same);
+        assert_eq!(choice(&HOVERS, 9), BorderHover::Same);
+        let t = tint(359.6, 12.4, 100.0, 250.0);
+        assert_eq!((t.hue, t.saturation), (359, 12));
+        assert_eq!((t.intensity, t.transparency), (100, 100));
     }
 
     #[test]
