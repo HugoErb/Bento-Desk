@@ -30,6 +30,7 @@ use bento_win::tray::{TrayEvent, TrayIcon};
 use bento_win::window::{self, Kind, Message, OwnedWindow, msg};
 
 use crate::fences::FenceUi;
+use crate::hide::{self, Action};
 use crate::popup::{Overlay, Popup, RubberBand};
 use crate::sync::{self, DeskItem, LayoutInput, Placed};
 use crate::worker::{Cmd, Listing, Reply, ShellWorker};
@@ -466,9 +467,14 @@ impl App {
         self.set_timer(Timer::Save, 800);
     }
 
-    fn save_now(&self) {
-        if let Err(e) = bento_config::save_state(&self.paths, &self.state) {
-            tracing::error!("save layouts: {e}");
+    /// Returns false when the file could not be written.
+    fn save_now(&self) -> bool {
+        match bento_config::save_state(&self.paths, &self.state) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!("save layouts: {e}");
+                false
+            }
         }
     }
 
@@ -625,6 +631,9 @@ impl App {
         }
     }
 
+    /// Explorer restarted, or only announced its taskbar again: Windows 10
+    /// also sends `TaskbarCreated` when the DPI of the primary screen changes.
+    /// <https://learn.microsoft.com/windows/win32/shell/taskbar>
     fn on_explorer_restart(&mut self) {
         tracing::info!("Explorer restarted");
         if let Some(t) = &mut self.tray {
@@ -634,7 +643,11 @@ impl App {
         self.edges.clear();
         self.layer = None;
         self.desk_hook = None;
+        // Windows keeps the icons hidden: the saved marker makes
+        // `Reply::Connected` show them again.
         self.transition_hidden = false;
+        self.quick_hidden = false;
+        self.quick_hidden_global = false;
         self.connected = false;
         self.retries = 0;
         self.set_timer(Timer::Retry, 1500);
@@ -651,6 +664,88 @@ impl App {
         self.set_timer(Timer::Resync, 30);
     }
 
+    // ----- hidden icons --------------------------------------------------
+
+    /// True while Bento Desk has a reason to hide every icon.
+    fn wants_icons_hidden(&self) -> bool {
+        self.transition_hidden || self.quick_hidden_global
+    }
+
+    /// Real state of the icons, whoever hid them: Explorer hides its list
+    /// view. Read without a COM call, which could block the UI thread.
+    fn icons_hidden_now(&self) -> bool {
+        self.layer
+            .is_some_and(|l| l.listview.exists() && !l.listview.is_visible())
+    }
+
+    /// State of the menu "Hide or show the desktop".
+    pub fn desktop_hidden(&self) -> bool {
+        hide::desktop_hidden(
+            self.quick_hidden,
+            self.transition_hidden,
+            self.state.icons_hidden_by_app,
+            self.icons_hidden_now(),
+        )
+    }
+
+    fn send_icons_hidden(&self, hidden: bool, reason: &'static str) {
+        self.worker.send(Cmd::SetIconsHidden { hidden, reason });
+    }
+
+    fn apply_hide_action(&mut self, action: Action, reason: &'static str) {
+        match action {
+            Action::Nothing => {}
+            Action::MarkAndHide => {
+                // On disk first: without the marker, a crash would leave
+                // the icons hidden for good.
+                self.state.icons_hidden_by_app = true;
+                if self.save_now() {
+                    self.send_icons_hidden(true, reason);
+                } else {
+                    self.state.icons_hidden_by_app = false;
+                }
+            }
+            Action::Hide => self.send_icons_hidden(true, reason),
+            Action::Show => self.send_icons_hidden(false, reason),
+        }
+    }
+
+    fn hide_icons(&mut self, reason: &'static str) {
+        // Without the desktop layer the real state is unknown:
+        // `Reply::Connected` hides them later if still needed.
+        if self.layer.is_some() {
+            let action = hide::on_hide(self.state.icons_hidden_by_app, self.icons_hidden_now());
+            self.apply_hide_action(action, reason);
+        }
+    }
+
+    /// Shows the icons if Bento Desk hid them and nothing needs them hidden.
+    fn release_icons(&mut self, reason: &'static str) {
+        let action = hide::on_release(self.state.icons_hidden_by_app, self.wants_icons_hidden());
+        self.apply_hide_action(action, reason);
+    }
+
+    /// The worker applied (or not) a `SetIconsHidden` command.
+    fn on_icons_hidden(&mut self, hidden: bool, ok: bool) {
+        if hidden {
+            return;
+        }
+        let marker = self.state.icons_hidden_by_app;
+        if ok {
+            self.state.icons_hidden_by_app =
+                hide::marker_after_shown(marker, self.wants_icons_hidden());
+            if marker && !self.state.icons_hidden_by_app {
+                self.save_now();
+            }
+            // Explorer lists the icons again and reading them fails until it
+            // is done: read them several times.
+            self.start_resync();
+        } else if marker {
+            // Connect again, which shows them.
+            self.set_timer(Timer::Retry, 2000);
+        }
+    }
+
     /// Hides every desktop icon until the display transition is over (see
     /// [`TRANSITION_QUIET_MS`]). Quick-hide keeps its own state.
     fn hide_for_transition(&mut self) {
@@ -659,10 +754,9 @@ impl App {
         if self.transition_hidden || !self.connected || self.quick_hidden_global {
             return;
         }
-        tracing::debug!("display transition: icons hidden");
         self.transition_hidden = true;
         self.transition_since = now;
-        self.worker.send(Cmd::SetIconsHidden(true));
+        self.hide_icons("display transition");
     }
 
     /// Shows the icons hidden by [`Self::hide_for_transition`].
@@ -671,14 +765,11 @@ impl App {
             return;
         }
         self.transition_hidden = false;
-        tracing::debug!("display transition over: icons shown");
         // Keep watching a little: showing the icons may make Explorer move
         // some of them again.
         self.resync_until = bento_win::system::tick_ms() + 1500;
         self.resync_step = 0;
-        if !self.quick_hidden_global {
-            self.worker.send(Cmd::SetIconsHidden(false));
-        }
+        self.release_icons("display transition over");
     }
 
     /// True during a display transition, fast phase or slower checks.
@@ -1196,8 +1287,12 @@ impl App {
     }
 
     /// Puts every icon that is outside the visible screen back in view
-    /// (menu "Recover all icons").
+    /// (menu "Recover all icons"), and shows the icons whoever hid them.
     pub fn recover_all_icons(&mut self) {
+        self.transition_hidden = false;
+        self.quick_hidden_global = false;
+        self.set_quick_hide(false);
+        self.send_icons_hidden(false, "recover all icons");
         let vs = self.virtual_screen();
         let Some(work) = self.monitors.iter().find(|m| m.primary).map(|m| m.work) else {
             return;
@@ -1229,7 +1324,6 @@ impl App {
         let moves: Vec<(String, Point)> = lost.into_iter().zip(slots).collect();
         self.state.parked_free_icons.clear();
         self.state.covered_free_icons.clear();
-        self.quick_hidden = false;
         if !moves.is_empty() {
             self.worker.send(Cmd::Move(moves));
         }
@@ -1276,6 +1370,17 @@ impl App {
                     if has_fences {
                         self.worker.send(Cmd::FreePositioning);
                     }
+                    let action = hide::on_connected(
+                        self.state.icons_hidden_by_app,
+                        self.wants_icons_hidden(),
+                        self.icons_hidden_now(),
+                    );
+                    let reason = if action == Action::Show {
+                        "left hidden by Bento Desk"
+                    } else {
+                        "asked before the connection"
+                    };
+                    self.apply_hide_action(action, reason);
                     self.worker.send(Cmd::Snapshot);
                 }
                 Reply::ConnectFailed(e) => {
@@ -1301,6 +1406,12 @@ impl App {
                 Reply::Positioning => {}
                 // Icons reached their place, after a roll animation too.
                 Reply::Moved => self.shorten_handoffs(),
+                Reply::IconsHidden { hidden, result } => {
+                    self.on_icons_hidden(hidden, result.is_ok());
+                    if result.is_err() && !self.layer.is_some_and(|l| l.is_alive()) {
+                        self.on_explorer_restart();
+                    }
+                }
                 Reply::Icons(icons) => {
                     for (k, img) in icons {
                         if let Some(img) = img {
@@ -1413,6 +1524,21 @@ impl App {
         }
     }
 
+    /// Menu or shortcut "Hide or show the desktop". It follows the real
+    /// state, so one click always shows the icons, whoever hid them.
+    pub fn toggle_quick_hide(&mut self) {
+        if !self.desktop_hidden() {
+            self.set_quick_hide(true);
+            return;
+        }
+        // Shown by the end of quick-hide when Bento Desk hid them.
+        let released = self.quick_hidden_global && self.state.icons_hidden_by_app;
+        self.set_quick_hide(false);
+        if !released && self.icons_hidden_now() {
+            self.send_icons_hidden(false, "asked by the user");
+        }
+    }
+
     /// Quick-hide: hides icons and fences (except exclusions).
     pub fn set_quick_hide(&mut self, hide: bool) {
         if hide == self.quick_hidden {
@@ -1427,7 +1553,7 @@ impl App {
         if hide {
             if global {
                 self.quick_hidden_global = true;
-                self.worker.send(Cmd::SetIconsHidden(true));
+                self.hide_icons("quick-hide");
             } else if !self.config.quick_hide.keep_free_icons {
                 // Remember free icons for crash recovery before parking.
                 let fenced: HashSet<String> = self
@@ -1449,7 +1575,7 @@ impl App {
             }
         } else if self.quick_hidden_global {
             self.quick_hidden_global = false;
-            self.worker.send(Cmd::SetIconsHidden(false));
+            self.release_icons("quick-hide over");
         } else if !self.state.parked_free_icons.is_empty() {
             let moves: Vec<(String, Point)> = self
                 .state
@@ -1699,10 +1825,7 @@ impl App {
             msg::WM_TIMER => self.on_timer(m.wparam),
             msg::WM_HOTKEY => match m.wparam as i32 {
                 HK_PEEK => self.toggle_peek(),
-                HK_QUICK_HIDE => {
-                    let h = !self.quick_hidden;
-                    self.set_quick_hide(h);
-                }
+                HK_QUICK_HIDE => self.toggle_quick_hide(),
                 HK_NEXT_PAGE if self.config.pages.enabled => self.switch_page(1),
                 HK_PREV_PAGE if self.config.pages.enabled => self.switch_page(-1),
                 _ => {}
@@ -1773,7 +1896,9 @@ impl App {
         let Some(t) = Timer::from(id) else { return };
         self.kill_timer(t);
         match t {
-            Timer::Save => self.save_now(),
+            Timer::Save => {
+                self.save_now();
+            }
             Timer::Retry => self.try_attach(),
             Timer::Display => {
                 self.refresh_monitors(false);
@@ -2096,10 +2221,10 @@ impl App {
     pub fn shutdown(&mut self) {
         self.peek = None;
         self.popup = None;
-        if self.quick_hidden {
-            self.set_quick_hide(false);
-        }
-        self.show_after_transition();
+        self.transition_hidden = false;
+        self.quick_hidden_global = false;
+        self.set_quick_hide(false);
+        self.release_icons("exit");
         self.uncover_free_icons();
         if let Some(h) = &self.hook {
             h.disable();
@@ -2108,6 +2233,12 @@ impl App {
         self.fences.clear();
         self.edges.clear();
         self.tray = None;
+        // The marker is cleared only once Explorer has shown the icons.
+        for r in self.worker.close() {
+            if let Reply::IconsHidden { hidden, result } = r {
+                self.on_icons_hidden(hidden, result.is_ok());
+            }
+        }
     }
 }
 

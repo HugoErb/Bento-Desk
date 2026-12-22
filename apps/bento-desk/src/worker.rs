@@ -35,7 +35,11 @@ pub enum Cmd {
     Move(Vec<(String, Point)>),
     FreePositioning,
     RestorePositioning(u32),
-    SetIconsHidden(bool),
+    /// Hides or shows every icon. The reason goes to the log.
+    SetIconsHidden {
+        hidden: bool,
+        reason: &'static str,
+    },
     Icons(Vec<String>, i32),
     /// Reads the grid spacing and the icon size again.
     Metrics,
@@ -59,6 +63,11 @@ pub enum Reply {
     Positioning,
     /// A `Move` command was applied.
     Moved,
+    /// Answer to `SetIconsHidden`, checked in Explorer.
+    IconsHidden {
+        hidden: bool,
+        result: Result<(), String>,
+    },
     Icons(Vec<(String, Option<Image>)>),
     Error(String),
 }
@@ -97,14 +106,21 @@ impl ShellWorker {
     pub fn drain(&self) -> Vec<Reply> {
         self.rx.try_iter().collect()
     }
-}
 
-impl Drop for ShellWorker {
-    fn drop(&mut self) {
+    /// Lets the thread finish the commands already sent, stops it and
+    /// returns the last replies.
+    pub fn close(&mut self) -> Vec<Reply> {
         self.tx = None; // closes the channel, the thread exits
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+        self.drain()
+    }
+}
+
+impl Drop for ShellWorker {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -191,6 +207,16 @@ impl State {
             .collect();
         view.set_positions(&list).map_err(|e| e.to_string())
     }
+
+    fn set_icons_hidden(&self, hidden: bool) -> Result<(), String> {
+        let view = self.view.as_ref().ok_or("not connected")?;
+        view.set_icons_hidden(hidden).map_err(|e| e.to_string())?;
+        if view.icons_hidden().map_err(|e| e.to_string())? == hidden {
+            Ok(())
+        } else {
+            Err("Explorer kept the previous state".to_owned())
+        }
+    }
 }
 
 fn run(rx: Receiver<Cmd>, tx: Sender<Reply>, notify: Hwnd, msg: u32) {
@@ -270,12 +296,14 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Reply>, notify: Hwnd, msg: u32) {
                     reply(Reply::Error(format!("flags: {e}")));
                 }
             }
-            Cmd::SetIconsHidden(h) => {
-                if let Some(v) = &st.view
-                    && let Err(e) = v.set_icons_hidden(h)
-                {
-                    reply(Reply::Error(format!("hide icons: {e}")));
+            Cmd::SetIconsHidden { hidden, reason } => {
+                let result = st.set_icons_hidden(hidden);
+                let what = if hidden { "hidden" } else { "shown" };
+                match &result {
+                    Ok(()) => tracing::info!("desktop icons {what}: {reason}"),
+                    Err(e) => tracing::warn!("desktop icons not {what} ({reason}): {e}"),
                 }
+                reply(Reply::IconsHidden { hidden, result });
             }
             Cmd::Metrics => {
                 if let Some(v) = &st.view

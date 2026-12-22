@@ -108,7 +108,7 @@ impl App {
             b.action(t(Msg::TrayPeek), Command::Peek),
             b.check(
                 t(Msg::TrayQuickHide),
-                self.quick_hidden,
+                self.desktop_hidden(),
                 Command::ToggleQuickHide,
             ),
             b.action(t(Msg::TraySortNow), Command::SortNow),
@@ -381,10 +381,7 @@ impl App {
                 }
             }
             Command::Peek => self.toggle_peek(),
-            Command::ToggleQuickHide => {
-                let h = !self.quick_hidden;
-                self.set_quick_hide(h);
-            }
+            Command::ToggleQuickHide => self.toggle_quick_hide(),
             Command::SaveSnapshot => self.save_snapshot(None),
             Command::RestoreSnapshot(n) => self.restore_snapshot(&n),
             Command::TogglePause => self.toggle_pause(),

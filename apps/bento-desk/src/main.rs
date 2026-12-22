@@ -9,6 +9,7 @@
 
 mod app;
 mod fences;
+mod hide;
 mod logging;
 mod menus;
 mod peek;

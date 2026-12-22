@@ -265,8 +265,8 @@ impl DesktopFolderView {
         self.set_flags(mask, if hidden { mask } else { 0 })
     }
 
-    pub fn icons_hidden(&self) -> bool {
-        self.flags().is_ok_and(|f| f & FWF_NOICONS.0 as u32 != 0)
+    pub fn icons_hidden(&self) -> Result<bool> {
+        Ok(self.flags()? & FWF_NOICONS.0 as u32 != 0)
     }
 
     /// Cheap liveness check: fails once Explorer has restarted.

@@ -355,7 +355,12 @@ pub fn read_export(source: &Path) -> Result<ExportBundle> {
 /// Replaces configuration, layouts and snapshots with an export.
 pub fn import_all(paths: &Paths, bundle: &ExportBundle) -> Result<()> {
     save_config(paths, &bundle.config)?;
-    save_state(paths, &bundle.state)?;
+    // Tells who hid the icons of this desktop, not of the exported one.
+    let state = DesktopState {
+        icons_hidden_by_app: load_state(paths).icons_hidden_by_app,
+        ..bundle.state.clone()
+    };
+    save_state(paths, &state)?;
     for s in &bundle.snapshots {
         save_snapshot(paths, s)?;
     }
@@ -404,6 +409,42 @@ mod tests {
         assert_eq!(s.layouts[0].pages[0].fences[0].id, FenceId(7));
         assert!(s.next_id > 7);
         assert_eq!(s.layouts[0].pages[0].fences[0].tabs.len(), 1);
+    }
+
+    #[test]
+    fn hidden_icons_marker_is_optional_and_saved() {
+        let dir = temp_dir("marker");
+        let paths = Paths::in_dir(&dir);
+        // File written by version 0.1.2.
+        fs::write(
+            paths.state_file(),
+            r#"{"schema_version":1,"data":{"layouts":[{"key":"k"}],"original_folder_flags":1075839524}}"#,
+        )
+        .unwrap();
+        let mut s = load_state(&paths);
+        assert_eq!(s.layouts[0].key, "k");
+        assert!(!s.icons_hidden_by_app);
+        s.icons_hidden_by_app = true;
+        save_state(&paths, &s).unwrap();
+        assert!(load_state(&paths).icons_hidden_by_app);
+    }
+
+    #[test]
+    fn import_keeps_the_hidden_icons_marker_of_this_desktop() {
+        for (here, exported) in [(true, false), (false, true)] {
+            let paths = Paths::in_dir(&temp_dir(&format!("marker-import-{here}")));
+            let state = |marker| DesktopState {
+                icons_hidden_by_app: marker,
+                ..DesktopState::default()
+            };
+            save_state(&paths, &state(here)).unwrap();
+            let bundle = ExportBundle {
+                state: state(exported),
+                ..ExportBundle::default()
+            };
+            import_all(&paths, &bundle).unwrap();
+            assert_eq!(load_state(&paths).icons_hidden_by_app, here);
+        }
     }
 
     #[test]

@@ -560,6 +560,18 @@ Explorer ne rafraîchit pas toujours le bureau quand un fichier est créé par u
 
 Sur la machine de test, `RegisterHotKey` échoue pour Win+Espace, Ctrl+Win+Espace et Ctrl+Alt+Espace : ces combinaisons sont déjà prises. Ctrl+Alt+D et Ctrl+Win+Page suivante ou Page précédente s'enregistrent. Le raccourci Peek par défaut est donc **Ctrl+Alt+D**. Il se change dans la section Peek des paramètres, avec un enregistreur de combinaison.
 
+### Masquage de toutes les icônes
+
+`FWF_NOICONS` est l'option « Afficher les icônes du bureau » de Windows, qui la conserve après un redémarrage d'explorer ou du PC. Le champ `icons_hidden_by_app` de `layouts.json` indique que Bento Desk a masqué les icônes :
+
+- il est écrit avant le masquage et effacé seulement après un réaffichage réussi ;
+- s'il est présent à la connexion à explorer, les icônes sont réaffichées ;
+- s'il est absent, l'utilisateur a masqué ses icônes : seule une demande explicite les réaffiche (« Masquer ou afficher le bureau », « Récupérer toutes les icônes »).
+
+`TaskbarCreated` n'annonce pas toujours un redémarrage d'explorer : Windows 10 l'envoie aussi quand le DPI de l'écran principal change. Dans les deux cas, l'app se reconnecte et annule le masquage rapide.
+
+Doc : https://learn.microsoft.com/windows/win32/shell/taskbar
+
 ### Fenêtre de paramètres
 
 - Slint 1.19 avec le style Fluent, le backend winit et le **rendu logiciel**. Avec le rendu OpenGL (femtovg), le pilote graphique chargé porte la fenêtre à environ 150 Mo de working set. Le rendu logiciel la ramène à environ 22 Mo, pour un rendu identique dans une fenêtre de réglages.

@@ -386,6 +386,10 @@ pub struct DesktopState {
     /// Home positions of free icons hidden because a fence is shown over
     /// them, to put them back when uncovered or after a crash.
     pub covered_free_icons: BTreeMap<ItemKey, Point>,
+    /// Bento Desk hid every desktop icon with Explorer's "hide icons" flag,
+    /// which Windows keeps: they must be shown again, after a crash too.
+    /// False when the user hid them.
+    pub icons_hidden_by_app: bool,
     /// Key of the layout shown by the resident app. It can differ from the
     /// key of the connected monitors when automatic restore is off.
     pub current_layout: String,
