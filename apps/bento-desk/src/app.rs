@@ -288,6 +288,11 @@ pub struct App {
     pub pending_new: HashMap<String, u64>,
     pub pending_deleted: HashSet<String>,
     pub check_user_moves: bool,
+    /// Where the left button went down on the desktop icons, while held.
+    press: Option<Point>,
+    /// Fence over which dragged icons were just released, until their new
+    /// positions are read.
+    dropped: Option<sync::DropSpot>,
     /// End of the fast resync phase (tick, ms), see [`RESYNC_FAST_SPAN`].
     pub resync_until: u64,
     /// Next entry of [`RESYNC_DELAYS`] after the fast phase.
@@ -397,6 +402,8 @@ impl App {
             pending_new: HashMap::new(),
             pending_deleted: HashSet::new(),
             check_user_moves: false,
+            press: None,
+            dropped: None,
             resync_until: 0,
             resync_step: RESYNC_DELAYS.len(),
             monitor_retries: 0,
@@ -659,6 +666,7 @@ impl App {
         // moves: never let them take icons out of their fences.
         self.kill_timer(Timer::AfterDrag);
         self.check_user_moves = false;
+        self.dropped = None;
         self.resync_until = bento_win::system::tick_ms() + RESYNC_FAST_SPAN;
         self.resync_step = 0;
         self.set_timer(Timer::Resync, 30);
@@ -1124,7 +1132,7 @@ impl App {
                         self.config.sorting.auto_apply,
                         &item,
                         &placed,
-                        self.spacing,
+                        self.icon_size,
                         now,
                     )
                 });
@@ -1160,8 +1168,16 @@ impl App {
             }
         }
 
-        if self.check_user_moves {
-            self.check_user_moves = false;
+        // A snapshot read for another reason before the check of a drop
+        // handles it too: otherwise the dropped icons would be taken for
+        // free icons covered by the fence, and hidden.
+        if self.check_user_moves || self.dropped.is_some() {
+            let spot = if std::mem::take(&mut self.check_user_moves) {
+                self.dropped.take()
+            } else {
+                self.dropped
+            };
+            let mut joining = Vec::new();
             let moved = sync::moved_by_user(&self.expected, &self.items);
             let spacing = self.spacing;
             let pct = self.config.layout.icon_spacing;
@@ -1178,10 +1194,14 @@ impl App {
                 if self.state.covered_free_icons.contains_key(&key) {
                     continue;
                 }
+                let target = match spot {
+                    Some(s) => Some(s.fence),
+                    None => sync::fence_at(&placed, pos, icon),
+                };
                 let allowed = self
                     .state
                     .layout(&self.layout_key)
-                    .is_none_or(|l| sync::move_allowed(l, &placed, &key, pos, spacing));
+                    .is_none_or(|l| sync::move_allowed(l, &key, target));
                 if !allowed {
                     // Locked fence: the icon returns where it was.
                     if let Some(old) = self.expected.get(&key).copied()
@@ -1192,9 +1212,18 @@ impl App {
                     }
                     continue;
                 }
-                if let Some(l) = self.state.layout_mut(&self.layout_key) {
+                if spot.is_some() {
+                    joining.push((key, pos));
+                } else if let Some(l) = self.state.layout_mut(&self.layout_key) {
                     changed |= sync::apply_user_move(l, &placed, &key, pos, spacing, pct, icon);
                 }
+            }
+            if let Some(s) = spot
+                && let Some(l) = self.state.layout_mut(&self.layout_key)
+                && sync::apply_drop(l, &s, &joining, spacing, pct)
+            {
+                tracing::debug!("{} icons dropped in fence {:?}", joining.len(), s.fence);
+                changed = true;
             }
             if !back.is_empty() {
                 self.worker.send(Cmd::Move(back));
@@ -1482,9 +1511,23 @@ impl App {
             );
         }
         match ev {
-            MouseEvent::LeftDown => self.on_desktop_click(p),
+            MouseEvent::LeftDown => {
+                self.press = Some(p);
+                self.on_desktop_click(p);
+            }
             MouseEvent::LeftUp => {
+                let press = self.press.take();
                 if self.connected {
+                    // The press is unknown when it brought the desktop to
+                    // the front (the hook was not installed yet).
+                    let (dx, dy) = bento_win::input::drag_size();
+                    let dragged = press
+                        .is_none_or(|d| (d.x - p.x).abs() >= dx || (d.y - p.y).abs() >= dy)
+                        && self.fences.iter().all(|f| f.drag.is_none());
+                    if dragged {
+                        // Now: the fence may roll up before the check.
+                        self.dropped = sync::drop_spot(&self.placed(), p);
+                    }
                     self.set_timer(Timer::AfterDrag, 250);
                 }
             }

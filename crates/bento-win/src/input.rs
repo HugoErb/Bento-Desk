@@ -7,8 +7,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LBUTTON, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXDOUBLECLK, SM_CXVIRTUALSCREEN, SM_CYDOUBLECLK,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, SM_CXDOUBLECLK, SM_CXDRAG, SM_CXVIRTUALSCREEN, SM_CYDOUBLECLK,
+    SM_CYDRAG, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 /// Cursor position in screen coordinates.
@@ -34,6 +34,12 @@ pub fn double_click_size() -> (i32, i32) {
             GetSystemMetrics(SM_CYDOUBLECLK),
         )
     }
+}
+
+/// Distance the pointer moves, button held, before a drag starts, pixels.
+pub fn drag_size() -> (i32, i32) {
+    // SAFETY: plain index values.
+    unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) }
 }
 
 pub fn ctrl_down() -> bool {

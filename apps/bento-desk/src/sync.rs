@@ -277,13 +277,77 @@ pub fn moved_by_user(
         .collect()
 }
 
-/// Fence whose icon area contains the center of an icon cell at `pos`.
-pub fn fence_at(placed: &[Placed], pos: Point, cell: Size) -> Option<FenceId> {
-    let c = pos.offset(cell.width / 2, cell.height / 2);
+/// Fence whose icon area contains the center of the image of an icon at
+/// `pos` (its top-left corner).
+pub fn fence_at(placed: &[Placed], pos: Point, icon_size: i32) -> Option<FenceId> {
+    let c = pos.offset(icon_size / 2, icon_size / 2);
     placed
         .iter()
         .find(|p| !p.rolled && !p.hidden && !p.portal && p.body.contains(c))
         .map(|p| p.id)
+}
+
+/// Place in an open fence where the user released dragged icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DropSpot {
+    pub fence: FenceId,
+    /// Icon area of the fence at that moment: it may roll up before the new
+    /// icon positions are read.
+    pub body: Rect,
+    /// Pointer position.
+    pub at: Point,
+}
+
+/// Open fence of desktop icons under the pointer `p`.
+pub fn drop_spot(placed: &[Placed], p: Point) -> Option<DropSpot> {
+    placed
+        .iter()
+        .find(|f| !f.rolled && !f.hidden && !f.portal && f.rect.contains(p))
+        .map(|f| DropSpot {
+            fence: f.id,
+            body: f.body,
+            at: p,
+        })
+}
+
+/// Icons dragged together and released over a fence all join its active
+/// tab, in reading order from the cell under the pointer, wherever Explorer
+/// put each of them. Returns true when the model changed.
+pub fn apply_drop(
+    layout: &mut Layout,
+    spot: &DropSpot,
+    icons: &[(String, Point)],
+    desktop_spacing: Size,
+    spacing_percent: u16,
+) -> bool {
+    let joins = layout
+        .fence(spot.fence)
+        .and_then(|f| f.active())
+        .is_some_and(|t| !t.content.is_portal());
+    if icons.is_empty() || !joins {
+        return false;
+    }
+    let mut icons: Vec<&(String, Point)> = icons.iter().collect();
+    icons.sort_by_key(|(_, p)| (p.y, p.x));
+    for page in &mut layout.pages {
+        for f in &mut page.fences {
+            for (key, _) in &icons {
+                f.remove_item(key);
+            }
+        }
+    }
+    let Some(tab) = layout.fence_mut(spot.fence).and_then(|f| f.active_mut()) else {
+        return true;
+    };
+    let scroll = tab.scroll_row;
+    if let Some(items) = tab.content.desktop_items_mut() {
+        let cell = fence_cell(desktop_spacing, spacing_percent);
+        // `index_at` takes the corner of a cell centered on the pointer.
+        let corner = spot.at.offset(-cell.width / 2, -cell.height / 2);
+        let first = Grid::new(spot.body, cell).index_at(corner, scroll, items.len());
+        items.splice(first..first, icons.into_iter().map(|(k, _)| k.clone()));
+    }
+    true
 }
 
 /// Applies a user move: the icon joins, leaves or moves inside a fence.
@@ -299,7 +363,7 @@ pub fn apply_user_move(
 ) -> bool {
     let cell = fence_cell(desktop_spacing, spacing_percent);
     let shift = icon_offset(cell, desktop_spacing, icon_size);
-    let target = fence_at(placed, pos, desktop_spacing);
+    let target = fence_at(placed, pos, icon_size);
     let source = layout
         .pages
         .iter()
@@ -354,13 +418,8 @@ pub fn apply_user_move(
 
 /// False when a user move would add an icon to, remove it from or reorder
 /// it inside a locked fence. The icon must then go back where it was.
-pub fn move_allowed(
-    layout: &Layout,
-    placed: &[Placed],
-    key: &str,
-    pos: Point,
-    desktop_spacing: Size,
-) -> bool {
+/// `target`: the fence the icon would join.
+pub fn move_allowed(layout: &Layout, key: &str, target: Option<FenceId>) -> bool {
     let locked = |id: FenceId| layout.fence(id).is_some_and(|f| f.locked);
     let source = layout
         .pages
@@ -370,7 +429,7 @@ pub fn move_allowed(
     if source.is_some_and(|f| f.locked) {
         return false;
     }
-    !fence_at(placed, pos, desktop_spacing).is_some_and(locked)
+    !target.is_some_and(locked)
 }
 
 /// Fence that should receive a new desktop item: first matching rule,
@@ -382,7 +441,7 @@ pub fn fence_for_new_item(
     auto_rules: bool,
     item: &DeskItem,
     placed: &[Placed],
-    desktop_spacing: Size,
+    icon_size: i32,
     now: u64,
 ) -> Option<FenceId> {
     let open = |id: FenceId| layout.fence(id).is_some_and(|f| !f.locked);
@@ -392,7 +451,7 @@ pub fn fence_for_new_item(
     {
         return Some(r.target);
     }
-    fence_at(placed, item.pos, desktop_spacing).filter(|id| open(*id))
+    fence_at(placed, item.pos, icon_size).filter(|id| open(*id))
 }
 
 /// Free grid slots on a work area, column by column from the top-left
@@ -770,17 +829,85 @@ mod tests {
             placed(2, Rect::from_xywh(500, 0, 400, 200)),
         ];
         // Out of the locked fence: refused.
-        assert!(!move_allowed(&l, &pl, "a", Point::new(900, 900), CELL));
-        assert!(!move_allowed(&l, &pl, "a", Point::new(510, 10), CELL));
+        let at = |x, y| fence_at(&pl, Point::new(x, y), 48);
+        assert!(!move_allowed(&l, "a", at(900, 900)));
+        assert!(!move_allowed(&l, "a", at(510, 10)));
         // Into the locked fence: refused, from a fence or from the desktop.
-        assert!(!move_allowed(&l, &pl, "b", Point::new(10, 10), CELL));
-        assert!(!move_allowed(&l, &pl, "free", Point::new(10, 10), CELL));
+        assert!(!move_allowed(&l, "b", at(10, 10)));
+        assert!(!move_allowed(&l, "free", at(10, 10)));
         // Elsewhere: allowed.
-        assert!(move_allowed(&l, &pl, "b", Point::new(900, 900), CELL));
-        assert!(move_allowed(&l, &pl, "free", Point::new(510, 10), CELL));
+        assert!(move_allowed(&l, "b", at(900, 900)));
+        assert!(move_allowed(&l, "free", at(510, 10)));
         // New items never land in the locked fence.
         let (_, it) = item("new", 10, 10);
-        assert_eq!(fence_for_new_item(&l, &[], false, &it, &pl, CELL, 0), None);
+        assert_eq!(fence_for_new_item(&l, &[], false, &it, &pl, 48, 0), None);
+    }
+
+    /// A fence one row high at 125 %: 120 x 123 spacing, 60-pixel icons.
+    fn one_row_fence() -> Placed {
+        let mut p = placed(1, Rect::from_xywh(108, 138, 484, 127));
+        p.rect = Rect::from_xywh(100, 100, 500, 172);
+        p.cover = p.rect;
+        p
+    }
+
+    #[test]
+    fn drop_anywhere_in_an_open_fence_joins_it() {
+        let pl = [one_row_fence()];
+        let spacing = Size::new(120, 123);
+        // Pointer near each corner, the icon held by its center.
+        for (x, y) in [(110, 140), (590, 140), (110, 265), (590, 265)] {
+            let at = Point::new(x, y);
+            let mut l = layout(vec![fence(1, &["a", "b"]), fence(2, &[])]);
+            let spot = drop_spot(&pl, at).unwrap();
+            let icon = ("new".to_owned(), at.offset(-30, -30));
+            assert!(apply_drop(&mut l, &spot, &[icon], spacing, 100));
+            assert!(l.fence(FenceId(1)).unwrap().contains_item("new"), "{at:?}");
+        }
+        assert_eq!(drop_spot(&pl, Point::new(99, 200)), None);
+        assert_eq!(drop_spot(&pl, Point::new(300, 280)), None);
+    }
+
+    #[test]
+    fn icons_dragged_together_all_join_the_fence() {
+        let mut l = layout(vec![fence(1, &["a", "b"]), fence(2, &["c", "d"])]);
+        let pl = [one_row_fence()];
+        // Second cell. "y" and "c" land outside the fence.
+        let spot = drop_spot(&pl, Point::new(290, 200)).unwrap();
+        let icons = [
+            ("y".to_owned(), Point::new(260, 293)),
+            ("c".to_owned(), Point::new(700, 170)),
+            ("x".to_owned(), Point::new(260, 170)),
+        ];
+        assert!(apply_drop(&mut l, &spot, &icons, Size::new(120, 123), 100));
+        let items = |id| {
+            l.fence(FenceId(id)).unwrap().tabs[0]
+                .content
+                .desktop_items()
+                .to_vec()
+        };
+        assert_eq!(items(1), ["a", "x", "c", "y", "b"]);
+        assert_eq!(items(2), ["d"]);
+        assert!(!apply_drop(&mut l, &spot, &[], Size::new(120, 123), 100));
+    }
+
+    #[test]
+    fn drop_counts_even_if_the_fence_rolls_up_at_once() {
+        let mut l = layout(vec![fence(1, &["a"])]);
+        let open = one_row_fence();
+        let at = Point::new(300, 250);
+        let spot = drop_spot(&[open], at).unwrap();
+        // Rolled up when the new positions are read: the position alone no
+        // longer tells the fence, the recorded spot does.
+        let mut rolled = open;
+        rolled.rolled = true;
+        rolled.body = Rect::default();
+        let pos = at.offset(-30, -30);
+        assert_eq!(drop_spot(&[rolled], at), None);
+        assert_eq!(fence_at(&[rolled], pos, 60), None);
+        let icons = [("new".to_owned(), pos)];
+        assert!(apply_drop(&mut l, &spot, &icons, Size::new(120, 123), 100));
+        assert!(l.fence(FenceId(1)).unwrap().contains_item("new"));
     }
 
     #[test]
@@ -932,16 +1059,16 @@ mod tests {
         let pl = [placed(1, Rect::from_xywh(0, 0, 400, 400))];
         let (_, game) = item("Game.lnk", 1500, 900);
         assert_eq!(
-            fence_for_new_item(&l, &rules, true, &game, &pl, CELL, 0),
+            fence_for_new_item(&l, &rules, true, &game, &pl, 48, 0),
             Some(FenceId(2))
         );
         let (_, other) = item("doc.txt", 10, 10);
         assert_eq!(
-            fence_for_new_item(&l, &rules, true, &other, &pl, CELL, 0),
+            fence_for_new_item(&l, &rules, true, &other, &pl, 48, 0),
             Some(FenceId(1))
         );
         assert_eq!(
-            fence_for_new_item(&l, &rules, false, &game, &pl, CELL, 0),
+            fence_for_new_item(&l, &rules, false, &game, &pl, 48, 0),
             None
         );
     }
