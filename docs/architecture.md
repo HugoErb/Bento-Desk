@@ -572,6 +572,20 @@ Sur la machine de test, `RegisterHotKey` échoue pour Win+Espace, Ctrl+Win+Espac
 
 Doc : https://learn.microsoft.com/windows/win32/shell/taskbar
 
+### Dépôt d'icônes dans une fence
+
+Un dépôt sur la barre de titre arrive à l'`IDropTarget` de la fence. Dans le corps, la fenêtre est transparente : la liste d'icônes d'explorer reçoit le dépôt et l'app compare ensuite les positions. La position d'une icône ne suffit pas à désigner la fence : elle dépend de l'endroit où l'icône a été saisie, et les icônes déplacées ensemble gardent leurs écarts. La fence est donc celle qui se trouve sous le pointeur au relâchement. Elle est retenue aussitôt, car elle peut s'enrouler avant la lecture des positions. Toutes les icônes déplacées y entrent.
+
+Un dépôt sur une autre icône reste géré par Windows (déplacement dans un dossier, ouverture avec un programme).
+
+### Taille des icônes et mise à l'échelle
+
+`IFolderView2::GetViewModeAndIconSize` donne la taille à 96 DPI, alors que `GetSpacing` et `GetItemPosition` donnent des pixels physiques. À 125 %, une taille annoncée de 48 est dessinée en 60 pixels. `DesktopFolderView::icon_size` la convertit avec le DPI de la liste d'icônes. Les listes d'images système suivent aussi le DPI (20, 40 et 60 pixels à 125 %), sauf la liste « jumbo » (256). Les marges entre la position, l'image (5 pixels) et le libellé (3 pixels) ne changent pas avec l'échelle (mesuré à 100 et 125 %).
+
+`GIL_CHECKSHIELD` ne signale pas tous les boucliers d'administrateur qu'explorer dessine : la comparaison entre une copie et la vraie icône ignore donc toujours ce coin, puis la copie reprend l'image peinte par explorer.
+
+Doc : https://learn.microsoft.com/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifolderview2-getviewmodeandiconsize
+
 ### Fenêtre de paramètres
 
 - Slint 1.19 avec le style Fluent, le backend winit et le **rendu logiciel**. Avec le rendu OpenGL (femtovg), le pilote graphique chargé porte la fenêtre à environ 150 Mo de working set. Le rendu logiciel la ramène à environ 22 Mo, pour un rendu identique dans une fenêtre de réglages.
