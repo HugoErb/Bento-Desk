@@ -45,24 +45,20 @@ pub struct CopyMetrics {
     pub dpi: u32,
 }
 
-/// Space Explorer leaves above the image of a desktop icon (DIP).
+/// Space Explorer leaves above the image of a desktop icon, in physical
+/// pixels at every scale (measured at 100 and 125 %).
 const IMAGE_TOP: i32 = 5;
-/// Space between the image and its label (DIP).
+/// Space between the image and its label, in physical pixels too.
 const LABEL_GAP: i32 = 3;
 
 /// Rectangles of the image and of the label (two lines at most) of an
 /// icon placed at `at`.
 pub fn copy_rects(at: Point, m: &CopyMetrics, line_height: f32) -> (RectF, RectF) {
     let size = m.icon_size.max(1) as f32;
-    let image = RectF::xywh(
-        at.x as f32,
-        (at.y + dip_to_px(IMAGE_TOP, m.dpi)) as f32,
-        size,
-        size,
-    );
+    let image = RectF::xywh(at.x as f32, (at.y + IMAGE_TOP) as f32, size, size);
     let center = image.left + size / 2.0;
     let half = m.label_width.max(1) as f32 / 2.0;
-    let top = image.bottom + dip_to_px(LABEL_GAP, m.dpi) as f32;
+    let top = image.bottom + LABEL_GAP as f32;
     let label = RectF::new(center - half, top, center + half, top + 2.0 * line_height);
     (image, label)
 }
@@ -155,10 +151,11 @@ pub fn icon_painted(shot: &Image, at: Point, icon: &IconImage, m: &CopyMetrics) 
         .overlay
         .as_ref()
         .map_or(0, |o| overlay_rect(rect, o).width() as i32);
-    let sh_side = icon
-        .shield
-        .as_ref()
-        .map_or(0, |s| shield_rect(rect, s).width() as i32);
+    // Left out even without a known shield: the shell does not report every
+    // shield Explorer draws.
+    let sh_side = icon.shield.as_ref().map_or(size / 2, |s| {
+        (shield_rect(rect, s).width() as i32).max(size / 2)
+    });
     let (mut compared, mut wrong) = (0u32, 0u32);
     for y in 0..size {
         for x in 0..size {
@@ -245,6 +242,15 @@ mod tests {
         assert_eq!(image, RectF::xywh(43.0, 38.0, 48.0, 48.0));
         // Label centered under the image, as wide as the desktop spacing.
         assert_eq!(label, RectF::new(19.0, 89.0, 115.0, 121.0));
+        // At 125 %, the margins stay the same (measured on Explorer).
+        let m = CopyMetrics {
+            icon_size: 60,
+            label_width: 120,
+            dpi: 120,
+        };
+        let (image, label) = copy_rects(Point::new(44, 39), &m, 20.0);
+        assert_eq!(image, RectF::xywh(44.0, 44.0, 60.0, 60.0));
+        assert_eq!(label.top, 107.0);
     }
 
     #[test]
@@ -382,6 +388,12 @@ mod tests {
         let at = Point::new(40, 30);
         paint(&mut shot, &drawn, at);
         assert!(icon_painted(&shot, at, &real, &metrics()));
+        // A shield Explorer draws but the shell did not report.
+        let unknown = IconImage {
+            shield: None,
+            ..real.clone()
+        };
+        assert!(icon_painted(&shot, at, &unknown, &metrics()));
         // Explorer draws the arrow its own way at some sizes: its corner
         // is not compared either.
         let mut shot = solid(200, 200, [0, 0, 0, 0]);

@@ -237,7 +237,10 @@ pub struct App {
     pub connected: bool,
     pub items: BTreeMap<String, DeskItem>,
     pub spacing: Size,
+    /// Size of the desktop icon images, physical pixels.
     pub icon_size: i32,
+    /// DPI Explorer draws the desktop icons for, on every screen.
+    pub desk_dpi: u32,
     pub expected: BTreeMap<String, Point>,
     pub fences: Vec<FenceUi>,
     pub hook: Option<MouseHookThread>,
@@ -270,8 +273,8 @@ pub struct App {
     /// Images of the fenced desktop icons at `desk_icons_size`, for the
     /// copies drawn during roll animations.
     pub desk_icons: HashMap<String, DeskIcon>,
-    /// Icon size and label width the images were read for.
-    desk_icons_metrics: (i32, i32),
+    /// Metrics the images were read for.
+    desk_icons_metrics: Option<bento_render::copies::CopyMetrics>,
     /// Items being read, with the modification time and name asked for.
     desk_icons_loading: HashMap<String, (Option<u64>, String)>,
     desk_icons_tx: Sender<crate::worker::DeskIcons>,
@@ -352,6 +355,7 @@ impl App {
             items: BTreeMap::new(),
             spacing: Size::new(75, 100),
             icon_size: 48,
+            desk_dpi: 96,
             expected: BTreeMap::new(),
             fences: Vec::new(),
             hook: None,
@@ -385,7 +389,7 @@ impl App {
             wallpaper_rx,
             icon_cache: HashMap::new(),
             desk_icons: HashMap::new(),
-            desk_icons_metrics: (0, 0),
+            desk_icons_metrics: None,
             desk_icons_loading: HashMap::new(),
             desk_icons_tx,
             desk_icons_rx,
@@ -971,11 +975,11 @@ impl App {
     /// free ones under a fence, not loaded yet, for the copies drawn during
     /// roll animations.
     pub fn ensure_desk_icons(&mut self) {
-        let metrics = (self.icon_size, self.spacing.width);
-        if self.desk_icons_metrics != metrics {
+        let metrics = self.copy_metrics();
+        if self.desk_icons_metrics != Some(metrics) {
             self.desk_icons.clear();
             self.desk_icons_loading.clear();
-            self.desk_icons_metrics = metrics;
+            self.desk_icons_metrics = Some(metrics);
         }
         let Some(layout) = self.state.layout(&self.layout_key) else {
             return;
@@ -1005,8 +1009,7 @@ impl App {
         self.desk_icons_loading.extend(missing);
         crate::worker::load_desk_icons_async(
             items,
-            self.icon_size,
-            self.spacing.width,
+            metrics,
             self.desk_icons_tx.clone(),
             self.hwnd(),
             WM_DESK_ICONS,
@@ -1379,14 +1382,16 @@ impl App {
                 Reply::Connected {
                     spacing,
                     icon_size,
+                    dpi,
                     flags,
                 } => {
                     tracing::info!(
-                        "connected to the desktop view, spacing {spacing:?}, icon {icon_size}, flags {flags:#x}"
+                        "connected to the desktop view, spacing {spacing:?}, icon {icon_size} at {dpi} DPI, flags {flags:#x}"
                     );
                     self.connected = true;
                     self.spacing = spacing;
                     self.icon_size = icon_size;
+                    self.desk_dpi = dpi;
                     if self.state.original_folder_flags.is_none() {
                         self.state.original_folder_flags = Some(flags);
                         self.mark_dirty();
@@ -1420,15 +1425,20 @@ impl App {
                     }
                 }
                 Reply::Snapshot(items) => self.on_snapshot(items),
-                Reply::Metrics { spacing, icon_size } => {
-                    // Changed in Explorer (View menu, Ctrl + wheel): lay the
-                    // icons out again with the new grid.
-                    if (spacing, icon_size) != (self.spacing, self.icon_size) {
+                Reply::Metrics {
+                    spacing,
+                    icon_size,
+                    dpi,
+                } => {
+                    // Changed in Explorer (View menu, Ctrl + wheel, display
+                    // scale): lay the icons out again with the new grid.
+                    if (spacing, icon_size, dpi) != (self.spacing, self.icon_size, self.desk_dpi) {
                         tracing::info!(
-                            "desktop grid changed: spacing {spacing:?}, icon {icon_size}"
+                            "desktop grid changed: spacing {spacing:?}, icon {icon_size} at {dpi} DPI"
                         );
                         self.spacing = spacing;
                         self.icon_size = icon_size;
+                        self.desk_dpi = dpi;
                         self.worker.send(Cmd::Snapshot);
                     }
                 }

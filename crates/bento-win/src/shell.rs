@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 
-use bento_core::geometry::Point;
+use bento_core::geometry::{Point, dip_to_px, px_to_dip};
 use bento_core::image::Image;
 use windows::Win32::Foundation::{HWND, SIZE};
 use windows::Win32::Graphics::Gdi::{
@@ -162,14 +162,25 @@ fn hicon_image(hicon: HICON) -> Option<Image> {
     Some(img)
 }
 
-/// System image list showing icons of about `size` pixels.
-fn image_list_for(size: i32) -> u32 {
-    match size {
-        ..=16 => SHIL_SMALL,
-        17..=32 => SHIL_LARGE,
-        33..=48 => SHIL_EXTRALARGE,
-        _ => SHIL_JUMBO,
-    }
+/// Smallest system image list whose icons are not smaller than `size`
+/// pixels. The sizes of the lists follow the system DPI (16, 32 and 48
+/// pixels at 96 DPI; 20, 40 and 60 at 120), except the jumbo one (256).
+/// COM must be initialized on this thread.
+fn image_list_for(size: i32) -> Option<IImageList> {
+    let list = |id: u32| -> Option<IImageList> {
+        // SAFETY: plain list identifier.
+        // https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shgetimagelist
+        unsafe { SHGetImageList(id as i32) }.ok()
+    };
+    [SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE]
+        .into_iter()
+        .filter_map(list)
+        .find(|l| {
+            let (mut w, mut h) = (0, 0);
+            // SAFETY: valid out pointers.
+            unsafe { l.GetIconSize(&mut w, &mut h) }.is_ok() && w >= size
+        })
+        .or_else(|| list(SHIL_JUMBO))
 }
 
 /// Index of an item in the system image list (low 24 bits) and overlay
@@ -203,11 +214,9 @@ fn system_icon(path: &str) -> Option<(i32, i32)> {
 /// carries what the shell adds to the icon itself, such as the shield of
 /// a program that runs as administrator.
 fn system_list_image(index: i32, size: i32) -> Option<Image> {
-    // SAFETY: COM is initialized on this thread by the caller; the icon
-    // returned by GetIcon is ours to destroy.
-    // https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shgetimagelist
+    let list = image_list_for(size)?;
+    // SAFETY: the icon returned by GetIcon is ours to destroy.
     unsafe {
-        let list: IImageList = SHGetImageList(image_list_for(size) as i32).ok()?;
         let hicon = list.GetIcon(index, ILD_TRANSPARENT.0).ok()?;
         let img = hicon_image(hicon);
         let _ = DestroyIcon(hicon);
@@ -217,11 +226,9 @@ fn system_list_image(index: i32, size: i32) -> Option<Image> {
 
 /// Image of an overlay of the system image list for icons of `size` pixels.
 fn overlay_image(overlay: i32, size: i32) -> Option<Image> {
-    // SAFETY: COM is initialized on this thread by the caller; the icon
-    // returned by GetIcon is ours to destroy.
-    // https://learn.microsoft.com/windows/win32/api/shellapi/nf-shellapi-shgetimagelist
+    let list = image_list_for(size)?;
+    // SAFETY: the icon returned by GetIcon is ours to destroy.
     unsafe {
-        let list: IImageList = SHGetImageList(image_list_for(size) as i32).ok()?;
         let index = list.GetOverlayImage(overlay).ok()?;
         let hicon = list.GetIcon(index, ILD_TRANSPARENT.0).ok()?;
         let img = hicon_image(hicon);
@@ -246,14 +253,15 @@ pub struct DesktopItemImage {
     pub label: Option<Image>,
 }
 
-/// Images of a desktop item for icons of `size` pixels, its label `name`
-/// laid out in `label_width` pixels. Icon handlers may need a
+/// Images of a desktop item for icons of `size` pixels on a desktop drawn
+/// for `dpi`, its label `name` laid out in `label_width` pixels. Icon handlers may need a
 /// single-threaded apartment: call from an STA thread.
 pub fn desktop_item_image(
     path: &str,
     name: &str,
     size: i32,
     label_width: i32,
+    dpi: u32,
 ) -> Option<DesktopItemImage> {
     let sys = system_icon(path);
     // Internet shortcuts get a generic thumbnail: Explorer shows their
@@ -273,22 +281,22 @@ pub fn desktop_item_image(
         .or_else(|| item_image(path, size, SIIGBF_ICONONLY))?;
     let overlay = match sys {
         Some((_, ov)) if ov > 0 => {
-            let (source, drawn) = overlay_layout(size);
+            let (source, drawn) = overlay_layout(size, dpi);
             overlay_image(ov, source).and_then(|o| scale_fant(o, drawn))
         }
         _ => None,
     };
     let shield = has_shield(path)
         .then(|| {
-            let content = sys.and_then(|(index, _)| small_jumbo_icon(index, size));
-            shield_for(size, content)
+            let content = sys.and_then(|(index, _)| small_jumbo_icon(index, size, dpi));
+            shield_for(size, content, dpi)
         })
         .flatten();
     Some(DesktopItemImage {
         image,
         overlay,
         shield,
-        label: icon_label_image(name, label_width),
+        label: icon_label_image(name, label_width, dpi),
     })
 }
 
@@ -297,7 +305,7 @@ pub fn desktop_item_image(
 const LABEL_MARGIN: i32 = 2;
 
 /// Label of a desktop icon drawn like Explorer draws it: GDI text in the
-/// icon title font at the system DPI, white, centered, two lines at most
+/// icon title font at `dpi`, white, centered, two lines at most
 /// with an ellipsis, ClearType when the system uses it, over a soft dark
 /// shadow. Premultiplied, `width` pixels wide.
 ///
@@ -305,28 +313,28 @@ const LABEL_MARGIN: i32 = 2;
 /// alpha channel cannot hold: the text is drawn white on black and each
 /// pixel keeps its colors with the largest coverage as alpha. That is
 /// exact over a dark background and close over a light one.
-pub fn icon_label_image(text: &str, width: i32) -> Option<Image> {
+pub fn icon_label_image(text: &str, width: i32, dpi: u32) -> Option<Image> {
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::{
         CreateDIBSection, CreateFontIndirectW, DT_CALCRECT, DT_CENTER, DT_EDITCONTROL,
         DT_END_ELLIPSIS, DT_NOPREFIX, DT_WORD_ELLIPSIS, DT_WORDBREAK, DrawTextW, GdiFlush,
         GetTextMetricsW, LOGFONTW, SelectObject, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
     };
-    use windows::Win32::UI::HiDpi::{GetDpiForSystem, SystemParametersInfoForDpi};
+    use windows::Win32::UI::HiDpi::SystemParametersInfoForDpi;
     use windows::Win32::UI::WindowsAndMessaging::SPI_GETICONTITLELOGFONT;
 
     if text.is_empty() || width <= 0 {
         return None;
     }
     let mut lf = LOGFONTW::default();
-    // SAFETY: `lf` is a LOGFONTW of the size given; plain DPI query.
+    // SAFETY: `lf` is a LOGFONTW of the size given.
     unsafe {
         SystemParametersInfoForDpi(
             SPI_GETICONTITLELOGFONT.0,
             size_of::<LOGFONTW>() as u32,
             Some(&mut lf as *mut LOGFONTW as *mut c_void),
             0,
-            GetDpiForSystem(),
+            dpi,
         )
     }
     .ok()?;
@@ -487,29 +495,32 @@ fn shield_image(size: i32) -> Option<Image> {
 /// size it draws it at, scaled down with WIC's Fant filter. Measured:
 /// unscaled up to 48 pixels (16 below 32, then 32); above, growing from
 /// 32 to 96 as the icon goes from 48 to 256 pixels, read from the
-/// smallest list that is not smaller.
-fn overlay_layout(size: i32) -> (i32, i32) {
-    let drawn = match size {
+/// smallest list that is not smaller. Measured at 96 DPI, scaled for the
+/// others.
+fn overlay_layout(size: i32, dpi: u32) -> (i32, i32) {
+    let drawn = match px_to_dip(size, dpi) {
         ..32 => 16,
         32..=48 => 32,
-        _ => 32 + (size - 48) * 4 / 13,
+        s => 32 + (s - 48) * 4 / 13,
     };
-    let source = [16, 32, 48, 256]
+    let source = [16, 32, 48]
         .into_iter()
         .find(|&s| s >= drawn)
-        .unwrap_or(256);
-    (source, drawn)
+        .map_or(256, |s| dip_to_px(s, dpi));
+    (source, dip_to_px(drawn, dpi))
 }
 
 /// Shield Explorer draws over the bottom-right quarter of a desktop icon
 /// of `size` pixels: the size it reads it at, and the size it scales it
 /// to (Fant) before scaling it again to half the icon. It puts the shield
 /// in the image of its list (32, 48 or 256 pixels), then scales that
-/// image to the icon size (measured: exact from 20 to 160 pixels).
-fn shield_layout(size: i32) -> (i32, i32) {
-    match size {
-        ..=32 => (16, 16),
-        33..=48 => (32, 24),
+/// image to the icon size (measured at 96 DPI: exact from 20 to 160
+/// pixels). The jumbo list does not follow the DPI.
+fn shield_layout(size: i32, dpi: u32) -> (i32, i32) {
+    let px = |v| dip_to_px(v, dpi);
+    match px_to_dip(size, dpi) {
+        ..=32 => (px(16), px(16)),
+        33..=48 => (px(32), px(24)),
         _ => (256, 128),
     }
 }
@@ -517,9 +528,9 @@ fn shield_layout(size: i32) -> (i32, i32) {
 /// Size of an icon that has no image as large as `size` pixels, which
 /// Explorer then shows centered at its own size: the jumbo image list
 /// keeps such an icon unscaled in its top-left corner. `None` for icons
-/// of 48 pixels or less (other lists) and for real large icons.
-fn small_jumbo_icon(index: i32, size: i32) -> Option<i32> {
-    if size <= 48 {
+/// of 48 pixels (at 96 DPI) or less (other lists) and for real large icons.
+fn small_jumbo_icon(index: i32, size: i32, dpi: u32) -> Option<i32> {
+    if px_to_dip(size, dpi) <= 48 {
         return None;
     }
     let img = system_list_image(index, 256)?;
@@ -548,9 +559,9 @@ fn small_icon_extent(img: &Image) -> Option<i32> {
 /// follow the icon Explorer shows: `content` pixels when it is a smaller
 /// icon shown centered, the shield then sitting in the corner of that
 /// icon (measured), transparent pixels filling the rest of the corner.
-fn shield_for(size: i32, content: Option<i32>) -> Option<Image> {
+fn shield_for(size: i32, content: Option<i32>, dpi: u32) -> Option<Image> {
     let c = content.filter(|&c| c < size).unwrap_or(size);
-    let (source, in_list) = shield_layout(c);
+    let (source, in_list) = shield_layout(c, dpi);
     let shield = scale_fant(scale_fant(shield_image(source)?, in_list)?, c / 2)?;
     if c == size {
         return Some(shield);
@@ -830,18 +841,21 @@ mod tests {
             (200, (256, 78)),
             (256, (256, 96)),
         ] {
-            assert_eq!(overlay_layout(size), layout, "icon size {size}");
+            assert_eq!(overlay_layout(size, 96), layout, "icon size {size}");
         }
+        // 48 at 125 %: 60-pixel icons, arrow of the 40-pixel list.
+        assert_eq!(overlay_layout(60, 120), (40, 40));
     }
 
     #[test]
     fn shields_go_through_the_image_list_size() {
-        assert_eq!(shield_layout(20), (16, 16));
-        assert_eq!(shield_layout(32), (16, 16));
-        assert_eq!(shield_layout(36), (32, 24));
-        assert_eq!(shield_layout(48), (32, 24));
-        assert_eq!(shield_layout(52), (256, 128));
-        assert_eq!(shield_layout(256), (256, 128));
+        assert_eq!(shield_layout(20, 96), (16, 16));
+        assert_eq!(shield_layout(32, 96), (16, 16));
+        assert_eq!(shield_layout(36, 96), (32, 24));
+        assert_eq!(shield_layout(48, 96), (32, 24));
+        assert_eq!(shield_layout(52, 96), (256, 128));
+        assert_eq!(shield_layout(256, 96), (256, 128));
+        assert_eq!(shield_layout(60, 120), (40, 30));
     }
 
     #[test]
@@ -893,8 +907,8 @@ mod tests {
     fn long_word_labels_end_with_an_ellipsis_on_one_line() {
         // Explorer cuts a word wider than the label with an ellipsis
         // instead of breaking it over two lines.
-        let long = icon_label_image("99_seal2dagger_P.pak", 76).unwrap();
-        let two = icon_label_image("Visual Studio Code", 76).unwrap();
+        let long = icon_label_image("99_seal2dagger_P.pak", 76, 96).unwrap();
+        let two = icon_label_image("Visual Studio Code", 76, 96).unwrap();
         let (long_rows, two_rows) = (text_rows(&long), text_rows(&two));
         let last = |rows: &[u32]| *rows.last().unwrap();
         assert!(
@@ -910,7 +924,7 @@ mod tests {
     fn labels_leave_a_margin_on_each_side() {
         // Measured on the desktop with a 96-pixel spacing: the ellipsis
         // comes one letter earlier than in the full width.
-        let img = icon_label_image("99_seal2dagger_P.pak", 96).unwrap();
+        let img = icon_label_image("99_seal2dagger_P.pak", 96, 96).unwrap();
         let cols: Vec<u32> = (0..img.width)
             .filter(|&x| {
                 (0..img.height).any(|y| img.pixels[((y * img.width + x) * 4 + 3) as usize] > 200)

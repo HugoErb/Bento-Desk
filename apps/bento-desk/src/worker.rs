@@ -50,12 +50,14 @@ pub enum Reply {
     Connected {
         spacing: Size,
         icon_size: i32,
+        dpi: u32,
         flags: u32,
     },
-    /// Grid spacing and icon size of the desktop now.
+    /// Grid spacing, icon size (physical pixels) and DPI of the desktop now.
     Metrics {
         spacing: Size,
         icon_size: i32,
+        dpi: u32,
     },
     ConnectFailed(String),
     Snapshot(Vec<ItemSnap>),
@@ -262,11 +264,13 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Reply>, notify: Hwnd, msg: u32) {
                     Ok(v) => {
                         let spacing = v.spacing().unwrap_or(Size::new(75, 100));
                         let icon_size = v.icon_size().unwrap_or(48);
+                        let dpi = v.dpi();
                         let flags = v.flags().unwrap_or(0);
                         st.view = Some(v);
                         reply(Reply::Connected {
                             spacing,
                             icon_size,
+                            dpi,
                             flags,
                         });
                     }
@@ -309,7 +313,12 @@ fn run(rx: Receiver<Cmd>, tx: Sender<Reply>, notify: Hwnd, msg: u32) {
                 if let Some(v) = &st.view
                     && let (Ok(spacing), Ok(icon_size)) = (v.spacing(), v.icon_size())
                 {
-                    reply(Reply::Metrics { spacing, icon_size });
+                    let dpi = v.dpi();
+                    reply(Reply::Metrics {
+                        spacing,
+                        icon_size,
+                        dpi,
+                    });
                 }
             }
             Cmd::Icons(keys, size) => {
@@ -387,13 +396,11 @@ pub fn list_folder_async(
 pub type DeskIcons = Vec<(String, Option<bento_render::copies::IconImage>)>;
 
 /// Loads the images of desktop items (key, displayed name) as Explorer
-/// shows them, `size` pixels, labels `label_width` pixels wide, on a new
-/// thread. The result is sent on `tx` and `msg` is posted
+/// shows them for `metrics`, on a new thread. The result is sent on `tx` and `msg` is posted
 /// to `notify`.
 pub fn load_desk_icons_async(
     items: Vec<(String, String)>,
-    size: i32,
-    label_width: i32,
+    metrics: CopyMetrics,
     tx: Sender<DeskIcons>,
     notify: Hwnd,
     msg: u32,
@@ -406,7 +413,13 @@ pub fn load_desk_icons_async(
             let icons = items
                 .into_iter()
                 .map(|(key, name)| {
-                    let img = bento_win::shell::desktop_item_image(&key, &name, size, label_width);
+                    let img = bento_win::shell::desktop_item_image(
+                        &key,
+                        &name,
+                        metrics.icon_size,
+                        metrics.label_width,
+                        metrics.dpi,
+                    );
                     (key, img)
                 })
                 .collect();

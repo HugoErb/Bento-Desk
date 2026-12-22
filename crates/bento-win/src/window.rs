@@ -75,6 +75,16 @@ impl Hwnd {
         Some(Rect::new(r.left, r.top, r.right, r.bottom))
     }
 
+    /// DPI the window is drawn for, the system DPI on failure.
+    /// <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getdpiforwindow>
+    pub fn dpi(self) -> u32 {
+        // SAFETY: returns 0 for an invalid window.
+        match unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.raw()) } {
+            0 => crate::system::system_dpi(),
+            dpi => dpi,
+        }
+    }
+
     /// Screen position of the client-area origin.
     pub fn client_origin(self) -> Point {
         let mut p = POINT { x: 0, y: 0 };

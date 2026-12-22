@@ -10,7 +10,7 @@
 //! live on a dedicated worker thread so that a hung Explorer never blocks
 //! the UI thread.
 
-use bento_core::geometry::{Point, Size};
+use bento_core::geometry::{Point, Size, dip_to_px};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree, IServiceProvider,
@@ -222,14 +222,21 @@ impl DesktopFolderView {
         Ok(Size::new(p.x, p.y))
     }
 
-    /// Icon size in pixels.
+    /// DPI Explorer draws the desktop icons for.
+    pub fn dpi(&self) -> u32 {
+        self.listview.dpi()
+    }
+
+    /// Icon size in physical pixels, as drawn on screen. Explorer reports
+    /// it at 96 DPI, unlike the grid spacing: 48 stands for 60 pixels at
+    /// 125 %.
     pub fn icon_size(&self) -> Result<i32> {
         let mut mode = FOLDERVIEWMODE::default();
         let mut size = 0i32;
         // SAFETY: both are valid out pointers.
         unsafe { self.view.GetViewModeAndIconSize(&mut mode, &mut size) }
             .ctx("GetViewModeAndIconSize")?;
-        Ok(size)
+        Ok(dip_to_px(size, self.dpi()))
     }
 
     pub fn flags(&self) -> Result<u32> {

@@ -1142,13 +1142,13 @@ impl App {
             .collect()
     }
 
-    /// Desktop icon metrics of the copies. The desktop follows the system
-    /// DPI on every screen, not the DPI of the screen of the fence.
-    fn copy_metrics(&self) -> CopyMetrics {
+    /// Desktop icon metrics of the copies. The desktop follows one DPI on
+    /// every screen, not the DPI of the screen of the fence.
+    pub(crate) fn copy_metrics(&self) -> CopyMetrics {
         CopyMetrics {
             icon_size: self.icon_size,
             label_width: self.spacing.width,
-            dpi: bento_win::system::system_dpi(),
+            dpi: self.desk_dpi,
         }
     }
 
