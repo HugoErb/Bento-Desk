@@ -677,8 +677,7 @@ impl App {
             }
             self.mark_dirty();
             self.update_fence_geometry(i);
-            self.render_backdrop(i);
-            self.render_frame(i);
+            self.render_fence(i);
         }
     }
 
@@ -713,8 +712,7 @@ impl App {
         }
         self.mark_dirty();
         self.update_fence_geometry(i);
-        self.render_backdrop(i);
-        self.render_frame(i);
+        self.render_fence(i);
         self.relayout();
     }
 

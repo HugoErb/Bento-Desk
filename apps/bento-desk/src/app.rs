@@ -1872,7 +1872,8 @@ impl App {
                 }
                 self.apply_chameleon();
                 for i in 0..self.fences.len() {
-                    self.render_backdrop(i);
+                    // The border color can follow the new tint.
+                    self.render_fence(i);
                 }
             }
             msg::WM_TIMER => self.on_timer(m.wparam),

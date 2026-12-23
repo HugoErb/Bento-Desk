@@ -237,6 +237,26 @@ impl FenceUi {
         self.rect.offset(-o.x, -o.y)
     }
 
+    fn present_backdrop(&self) {
+        if let Some(Err(e)) = self
+            .back_surface
+            .as_ref()
+            .map(|s| s.present(self.backdrop.hwnd()))
+        {
+            tracing::debug!("present backdrop: {e}");
+        }
+    }
+
+    fn present_frame(&self) {
+        if let Some(Err(e)) = self
+            .frame_surface
+            .as_ref()
+            .map(|s| s.present(self.frame.hwnd()))
+        {
+            tracing::debug!("present frame: {e}");
+        }
+    }
+
     /// Moves both windows to `self.rect`.
     pub fn apply_rect(&self) {
         self.backdrop
@@ -349,8 +369,7 @@ impl App {
         self.apply_chameleon();
         for i in 0..self.fences.len() {
             self.update_fence_geometry(i);
-            self.render_backdrop(i);
-            self.render_frame(i);
+            self.render_fence(i);
             self.ensure_portal(i);
             let f = &mut self.fences[i];
             f.apply_visibility();
@@ -599,8 +618,7 @@ impl App {
                 running = true;
             }
             self.update_fence_geometry(i);
-            self.render_backdrop(i);
-            self.render_frame(i);
+            self.render_fence(i);
             self.render_free(i);
         }
         if running {
@@ -973,15 +991,40 @@ impl App {
     pub fn render_all(&mut self) {
         for i in 0..self.fences.len() {
             self.update_fence_geometry(i);
-            self.render_backdrop(i);
-            self.render_frame(i);
+            self.render_fence(i);
         }
     }
 
-    pub fn render_backdrop(&mut self, i: usize) {
-        let Some(ui) = self.fences.get(i) else { return };
+    /// Draws fence `i` again: background and frame. Both are painted before
+    /// either is shown, so that the border, in the frame, never lags behind
+    /// the background while the fence changes size.
+    pub fn render_fence(&mut self, i: usize) {
+        let backdrop = self.paint_backdrop(i);
+        let frame = self.paint_frame(i);
+        if let Some(ui) = self.fences.get(i) {
+            if backdrop {
+                ui.present_backdrop();
+            }
+            if frame {
+                ui.present_frame();
+            }
+        }
+    }
+
+    pub fn render_frame(&mut self, i: usize) {
+        if self.paint_frame(i) {
+            self.fences[i].present_frame();
+        }
+    }
+
+    /// Paints the background of fence `i` in its surface. False when there
+    /// is nothing to show.
+    fn paint_backdrop(&mut self, i: usize) -> bool {
+        let Some(ui) = self.fences.get(i) else {
+            return false;
+        };
         if ui.portal {
-            return;
+            return false;
         }
         let id = ui.id;
         let (w, h, dpi, tint) = (ui.rect.width(), ui.rect.height(), ui.dpi, ui.tint);
@@ -1000,7 +1043,7 @@ impl App {
         let animating = ui.anim.map(|_| ui.full_rect.height());
         ensure_surface(&mut ui.back_surface, gfx, w, h, animating);
         let Some(s) = ui.back_surface.as_mut() else {
-            return;
+            return false;
         };
         let view = BackdropView {
             width: w,
@@ -1013,23 +1056,20 @@ impl App {
             hovered,
             accent,
         };
-        if s.draw(gfx, |c| draw_backdrop(c, &view)).is_ok()
-            && let Err(e) = s.present(ui.backdrop.hwnd())
-        {
-            tracing::debug!("present backdrop: {e}");
-        }
+        s.draw(gfx, |c| draw_backdrop(c, &view)).is_ok()
     }
 
-    /// Draws the background again after the mouse entered or left fence `i`,
-    /// when it depends on it.
-    fn render_hover_glow(&mut self, i: usize) {
+    /// Draws fence `i` again after the mouse entered or left it.
+    fn render_hover(&mut self, i: usize) {
         let Some(ui) = self.fences.get(i) else { return };
         let tab = self
             .layout()
             .and_then(|l| l.fence(ui.id))
             .and_then(Fence::active);
         if glow_follows_hover(&effective_style(self, tab)) {
-            self.render_backdrop(i);
+            self.render_fence(i);
+        } else {
+            self.render_frame(i);
         }
     }
 
@@ -1063,9 +1103,11 @@ impl App {
         Some((style, tabs, fence.active_tab, title_visible, portal))
     }
 
-    pub fn render_frame(&mut self, i: usize) {
+    /// Paints the frame of fence `i` in its surface. False when there is
+    /// nothing to show.
+    fn paint_frame(&mut self, i: usize) -> bool {
         let Some((style, tabs, active, title_visible, portal)) = self.frame_view_data(i) else {
-            return;
+            return false;
         };
         let scroll_row = self
             .layout()
@@ -1123,9 +1165,9 @@ impl App {
         let animating = ui.anim.map(|_| ui.full_rect.height());
         ensure_surface(&mut ui.frame_surface, gfx, w, h, animating);
         let Some(s) = ui.frame_surface.as_mut() else {
-            return;
+            return false;
         };
-        let res = s.draw(gfx, |c| {
+        s.draw(gfx, |c| {
             if view.portal.is_some() {
                 let bv = BackdropView {
                     width: w,
@@ -1145,12 +1187,8 @@ impl App {
             }
             draw_copies(c, &copies, &copy_metrics, label_font);
             draw_frame(c, &view, &layout, mouse);
-        });
-        if res.is_ok()
-            && let Err(e) = s.present(ui.frame.hwnd())
-        {
-            tracing::debug!("present frame: {e}");
-        }
+        })
+        .is_ok()
     }
 
     /// Icons drawn as copies in the frame of fence `i` (key and position
@@ -1284,8 +1322,7 @@ impl App {
                     self.check_collapse();
                 }
                 if i < self.fences.len() {
-                    self.render_hover_glow(i);
-                    self.render_frame(i);
+                    self.render_hover(i);
                 }
             }
             msg::WM_LBUTTONDOWN => {
@@ -1377,7 +1414,7 @@ impl App {
                 self.set_temp_open(i, true);
                 return;
             }
-            self.render_hover_glow(i);
+            self.render_hover(i);
         }
         self.fences[i].mouse = Some(local);
         let Some(drag) = self.fences[i].drag else {
@@ -1450,8 +1487,7 @@ impl App {
             f.rect = r;
             f.apply_rect();
             if resized {
-                self.render_backdrop(i);
-                self.render_frame(i);
+                self.render_fence(i);
             }
             if moved {
                 // Icons follow the fence during the drag.
@@ -1482,8 +1518,7 @@ impl App {
                 self.mark_dirty();
                 self.update_fence_geometry(i);
                 self.apply_chameleon();
-                self.render_backdrop(i);
-                self.render_frame(i);
+                self.render_fence(i);
                 self.relayout();
             }
             DragKind::Pending(hit) => match hit {
@@ -1515,8 +1550,7 @@ impl App {
         self.fences[i].temp_open = open;
         self.fences[i].left_at = None;
         self.update_fence_geometry(i);
-        self.render_backdrop(i);
-        self.render_frame(i);
+        self.render_fence(i);
         self.relayout();
         if open {
             self.set_timer(Timer::Collapse, COLLAPSE_POLL_MS);
@@ -1590,8 +1624,7 @@ impl App {
                 if !h && self.fences[i].temp_open {
                     self.set_timer(Timer::Collapse, 0);
                 }
-                self.render_hover_glow(i);
-                self.render_frame(i);
+                self.render_hover(i);
             }
         }
     }
@@ -1657,8 +1690,7 @@ impl App {
         if let Some(i) = self.fences.iter().position(|f| f.id == id) {
             self.fences[i].temp_open = false;
             self.update_fence_geometry(i);
-            self.render_backdrop(i);
-            self.render_frame(i);
+            self.render_fence(i);
         }
         self.mark_dirty();
         self.relayout();
