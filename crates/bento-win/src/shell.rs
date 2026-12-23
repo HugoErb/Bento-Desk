@@ -309,10 +309,8 @@ const LABEL_MARGIN: i32 = 2;
 /// with an ellipsis, ClearType when the system uses it, over a soft dark
 /// shadow. Premultiplied, `width` pixels wide.
 ///
-/// ClearType gives each color channel its own coverage, which a single
-/// alpha channel cannot hold: the text is drawn white on black and each
-/// pixel keeps its colors with the largest coverage as alpha. That is
-/// exact over a dark background and close over a light one.
+/// Like in the list view of Explorer, the text is drawn white on black and
+/// every pixel it touches is opaque.
 pub fn icon_label_image(text: &str, width: i32, dpi: u32) -> Option<Image> {
     use windows::Win32::Foundation::{COLORREF, RECT};
     use windows::Win32::Graphics::Gdi::{
@@ -352,7 +350,7 @@ pub fn icon_label_image(text: &str, width: i32, dpi: u32) -> Option<Image> {
         let _ = GetTextMetricsW(dc, &mut tm);
         let line = tm.tmHeight.max(1);
         // Two lines and the shadow below.
-        let height = 2 * line + 2;
+        let height = 2 * line + 3;
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -393,38 +391,20 @@ pub fn icon_label_image(text: &str, width: i32, dpi: u32) -> Option<Image> {
                 DrawTextW(dc, &mut w, &mut calc, flags | DT_CALCRECT);
                 let used = calc.right.clamp(1, width);
                 let left = (width - used) / 2;
-                let draw = |dx: i32, dy: i32| -> Vec<u8> {
-                    std::ptr::write_bytes(bits as *mut u8, 0, n);
-                    let mut w: Vec<u16> = text.encode_utf16().collect();
-                    let mut r = RECT {
-                        left: left + dx,
-                        top: dy,
-                        right: left + used + dx,
-                        bottom: 2 * line + dy,
-                    };
-                    DrawTextW(dc, &mut w, &mut r, flags);
-                    let _ = GdiFlush();
-                    std::slice::from_raw_parts(bits as *const u8, n).to_vec()
+                std::ptr::write_bytes(bits as *mut u8, 0, n);
+                let mut w: Vec<u16> = text.encode_utf16().collect();
+                let mut r = RECT {
+                    left,
+                    top: 0,
+                    right: left + used,
+                    bottom: 2 * line,
                 };
-                let shadow = draw(1, 1);
-                let glyphs = draw(0, 0);
+                DrawTextW(dc, &mut w, &mut r, flags);
+                let _ = GdiFlush();
+                let mut px = std::slice::from_raw_parts(bits as *const u8, n).to_vec();
                 SelectObject(dc, old_bmp);
                 let _ = DeleteObject(HGDIOBJ(bmp.0));
-                let mut px = vec![0u8; n];
-                for ((o, g), s) in px
-                    .chunks_exact_mut(4)
-                    .zip(glyphs.chunks_exact(4))
-                    .zip(shadow.chunks_exact(4))
-                {
-                    let a_text = g[0].max(g[1]).max(g[2]) as u32;
-                    let a_shadow = s[0].max(s[1]).max(s[2]) as u32 * 3 / 4;
-                    // Text over its black shadow, premultiplied.
-                    let a = a_text + (255 - a_text) * a_shadow / 255;
-                    o[0] = g[0];
-                    o[1] = g[1];
-                    o[2] = g[2];
-                    o[3] = a as u8;
-                }
+                add_label_shadow(&mut px, width as usize);
                 Some(Image {
                     width: width as u32,
                     height: height as u32,
@@ -437,6 +417,33 @@ pub fn icon_label_image(text: &str, width: i32, dpi: u32) -> Option<Image> {
         let _ = DeleteObject(HGDIOBJ(font.0));
         let _ = DeleteDC(dc);
         result
+    }
+}
+
+/// Fills the alpha of white text drawn on black (BGRA, `width` pixels per
+/// row) as Explorer does for the icon labels: opaque where there is text,
+/// elsewhere a black shadow, blurred and falling to the bottom right. Each
+/// text pixel adds 1/16 to those from 1 to the left to 2 to the right and
+/// from 1 above to 3 below (measured on the desktop list view: exact within
+/// 1/255 on every label).
+fn add_label_shadow(px: &mut [u8], width: usize) {
+    let width = width.max(1);
+    let height = px.len() / 4 / width;
+    let text: Vec<bool> = px
+        .chunks_exact(4)
+        .map(|p| p[0] > 0 || p[1] > 0 || p[2] > 0)
+        .collect();
+    for (i, p) in px.chunks_exact_mut(4).enumerate() {
+        if text[i] {
+            p[3] = 255;
+            continue;
+        }
+        let (x, y) = (i % width, i / width);
+        let near = (y.saturating_sub(3)..(y + 2).min(height))
+            .flat_map(|ty| (x.saturating_sub(2)..(x + 2).min(width)).map(move |tx| ty * width + tx))
+            .filter(|&t| text[t])
+            .count();
+        p[3] = (near * 255 / 16).min(255) as u8;
     }
 }
 
@@ -894,11 +901,37 @@ mod tests {
         drop(com);
     }
 
-    /// Rows of a label image holding text (alpha above the shadow).
+    #[test]
+    fn label_shadow_is_blurred_like_explorer() {
+        // One text pixel at (3, 2), then two rows of four.
+        let (w, h) = (9, 8);
+        let mut px = vec![0u8; w * h * 4];
+        px[(2 * w + 3) * 4 + 1] = 58;
+        add_label_shadow(&mut px, w);
+        let alpha = |px: &[u8], x: usize, y: usize| px[(y * w + x) * 4 + 3];
+        assert_eq!(alpha(&px, 3, 2), 255, "text is opaque, even an edge");
+        for (x, y) in [(2, 1), (5, 1), (2, 5), (5, 5)] {
+            assert_eq!(alpha(&px, x, y), 15, "({x}, {y})");
+        }
+        for (x, y) in [(1, 2), (6, 2), (3, 0), (3, 6)] {
+            assert_eq!(alpha(&px, x, y), 0, "({x}, {y})");
+        }
+        let mut px = vec![0u8; w * h * 4];
+        for i in [2 * w + 2, 2 * w + 3, 2 * w + 4, 2 * w + 5] {
+            px[i * 4..i * 4 + 3].fill(255);
+            px[(i + w) * 4..(i + w) * 4 + 3].fill(255);
+        }
+        add_label_shadow(&mut px, w);
+        assert_eq!(alpha(&px, 4, 1), 63);
+        assert_eq!(alpha(&px, 4, 4), 127);
+        assert_eq!(alpha(&px, 4, 6), 63);
+    }
+
+    /// Rows of a label image holding text (the shadow is black).
     fn text_rows(img: &Image) -> Vec<u32> {
         (0..img.height)
             .filter(|&y| {
-                (0..img.width).any(|x| img.pixels[((y * img.width + x) * 4 + 3) as usize] > 200)
+                (0..img.width).any(|x| img.pixels[((y * img.width + x) * 4 + 1) as usize] > 200)
             })
             .collect()
     }
@@ -927,7 +960,7 @@ mod tests {
         let img = icon_label_image("99_seal2dagger_P.pak", 96, 96).unwrap();
         let cols: Vec<u32> = (0..img.width)
             .filter(|&x| {
-                (0..img.height).any(|y| img.pixels[((y * img.width + x) * 4 + 3) as usize] > 200)
+                (0..img.height).any(|y| img.pixels[((y * img.width + x) * 4 + 1) as usize] > 200)
             })
             .collect();
         let used = cols.last().unwrap() - cols.first().unwrap() + 1;
