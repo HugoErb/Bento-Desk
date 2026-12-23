@@ -94,7 +94,7 @@ cargo test --workspace
 The installer is built with [Inno Setup](https://jrsoftware.org/isinfo.php) 6:
 
 ```
-ISCC.exe /DAppVersion=0.1.3 installer\bento-desk.iss
+ISCC.exe /DAppVersion=0.1.4 installer\bento-desk.iss
 ```
 
 ## Project layout

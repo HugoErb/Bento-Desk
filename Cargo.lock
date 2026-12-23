@@ -450,7 +450,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bento-config"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bento-core",
  "serde",
@@ -461,7 +461,7 @@ dependencies = [
 
 [[package]]
 name = "bento-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "bento-desk"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "bento-config",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "bento-render"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bento-core",
  "bento-win",
@@ -493,7 +493,7 @@ dependencies = [
 
 [[package]]
 name = "bento-settings"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anyhow",
  "bento-config",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "bento-win"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "bento-core",
  "thiserror 2.0.21",
