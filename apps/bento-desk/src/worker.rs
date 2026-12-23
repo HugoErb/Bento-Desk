@@ -468,11 +468,10 @@ impl Watch {
 /// Reading the list view uses up its pending repaints: until the end, the
 /// screen mostly keeps the picture it had before the icons moved, not
 /// the generic icons Explorer shows while it reads the images it forgot.
-/// The copies drawn over it then look exactly right. Once the real icons
-/// are painted, the area is repainted on screen before the message is
-/// posted, so the copies can go at once. Once they are gone, it is left
-/// as it was: the caller draws the copies first, then has it repainted,
-/// so the real icons and their copies are not seen together.
+/// It may also lose the icons at any time (Explorer repaints by itself
+/// the icon the mouse leaves): the caller hides that. At the end, the area
+/// is repainted on screen before the message is posted, so what covers
+/// the real icons can go at once.
 pub fn watch_icons_async(
     listview: Hwnd,
     area: bento_core::geometry::Rect,
@@ -503,12 +502,15 @@ pub fn watch_icons_async(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             };
+            listview.repaint_now(client);
             let what = match watch {
-                Watch::Painted(_) => {
-                    listview.repaint_now(client);
-                    "painted"
+                // At once: the icons and their copies would show together.
+                Watch::Painted(_) => "painted",
+                Watch::Cleared(_) => {
+                    // The cover may only go once the screen has changed.
+                    bento_win::vsync::wait_composition();
+                    "cleared"
                 }
-                Watch::Cleared(_) => "cleared",
             };
             tracing::debug!(
                 "icons {what}: {seen} after {} ms",

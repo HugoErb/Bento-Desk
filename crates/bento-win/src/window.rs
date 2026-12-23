@@ -9,10 +9,11 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use bento_core::geometry::{Point, Rect};
+use bento_core::image::Image;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DeleteObject, FW_NORMAL,
-    HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, ScreenToClient,
+    HDC, HFONT, HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -24,6 +25,87 @@ use windows::core::PCWSTR;
 
 use crate::error::{Context, Result, last_error};
 use crate::util::{from_wide, pcwstr, wide};
+
+/// Pixels that `paint` draws in a memory DC of `w` x `h`: top-down BGRA,
+/// `None` when empty or when `paint` fails.
+fn dib_image(w: i32, h: i32, paint: impl FnOnce(HDC) -> bool) -> Option<Image> {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteDC, GdiFlush, SelectObject,
+    };
+
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let n = (w as usize) * (h as usize) * 4;
+    // SAFETY: the DC and the DIB section created here are selected out and
+    // deleted before returning; the bits stay valid while the bitmap lives
+    // and are read after GdiFlush.
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
+        }
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let result = match CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bmp) if !bits.is_null() => {
+                let old = SelectObject(dc, HGDIOBJ(bmp.0));
+                let ok = paint(dc);
+                let _ = GdiFlush();
+                let px = std::slice::from_raw_parts(bits as *const u8, n).to_vec();
+                SelectObject(dc, old);
+                let _ = DeleteObject(HGDIOBJ(bmp.0));
+                ok.then_some(Image {
+                    width: w as u32,
+                    height: h as u32,
+                    pixels: px,
+                })
+            }
+            _ => None,
+        };
+        let _ = DeleteDC(dc);
+        result
+    }
+}
+
+/// Picture of the screen `area` as shown now, layered windows included,
+/// without the mouse pointer: opaque, top-down BGRA. `None` on failure.
+/// <https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-bitblt>
+pub fn screen_image(area: Rect) -> Option<Image> {
+    use windows::Win32::Graphics::Gdi::{BitBlt, GetDC, ReleaseDC, SRCCOPY};
+
+    let (w, h) = (area.width(), area.height());
+    let mut img = dib_image(w, h, |dc| {
+        // SAFETY: the screen DC is released before returning; `dc` is a
+        // valid memory DC during the call.
+        unsafe {
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                return false;
+            }
+            let res = BitBlt(dc, 0, 0, w, h, Some(screen), area.left, area.top, SRCCOPY);
+            ReleaseDC(None, screen);
+            res.is_ok()
+        }
+    })?;
+    // GDI leaves the alpha of the screen undefined.
+    for px in img.pixels.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    Some(img)
+}
 
 /// Copyable, `Send` window handle. Only meaningful inside this process
 /// (or as a target of messages for windows of other processes).
@@ -105,61 +187,18 @@ impl Hwnd {
     /// the screen then keeps the old picture. Call [`Hwnd::repaint_now`]
     /// once done.
     /// <https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-printwindow>
-    pub fn print_client(self, area: Rect) -> Option<bento_core::image::Image> {
-        use windows::Win32::Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-            DIB_RGB_COLORS, DeleteDC, GdiFlush, SelectObject, SetViewportOrgEx,
-        };
+    pub fn print_client(self, area: Rect) -> Option<Image> {
+        use windows::Win32::Graphics::Gdi::SetViewportOrgEx;
         use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 
-        let (w, h) = (area.width(), area.height());
-        if w <= 0 || h <= 0 {
-            return None;
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let n = (w as usize) * (h as usize) * 4;
-        // SAFETY: the DC and the DIB section created here are selected out
-        // and deleted before returning; the bits stay valid while the
-        // bitmap lives and are read after GdiFlush. The viewport origin
-        // makes the window paint `area` at (0, 0).
-        unsafe {
-            let dc = CreateCompatibleDC(None);
-            if dc.is_invalid() {
-                return None;
+        dib_image(area.width(), area.height(), |dc| {
+            // SAFETY: `dc` is a valid memory DC during the call. The
+            // viewport origin makes the window paint `area` at (0, 0).
+            unsafe {
+                let _ = SetViewportOrgEx(dc, -area.left, -area.top, None);
+                PrintWindow(self.raw(), dc, PRINT_WINDOW_FLAGS(0)).as_bool()
             }
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let result = match CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-            {
-                Ok(bmp) if !bits.is_null() => {
-                    let old = SelectObject(dc, HGDIOBJ(bmp.0));
-                    let _ = SetViewportOrgEx(dc, -area.left, -area.top, None);
-                    let ok = PrintWindow(self.raw(), dc, PRINT_WINDOW_FLAGS(0)).as_bool();
-                    let _ = GdiFlush();
-                    let px = std::slice::from_raw_parts(bits as *const u8, n).to_vec();
-                    SelectObject(dc, old);
-                    let _ = DeleteObject(HGDIOBJ(bmp.0));
-                    ok.then_some(bento_core::image::Image {
-                        width: w as u32,
-                        height: h as u32,
-                        pixels: px,
-                    })
-                }
-                _ => None,
-            };
-            let _ = DeleteDC(dc);
-            result
-        }
+        })
     }
 
     /// Repaints the client `area` (client coordinates) on screen and waits
@@ -885,4 +924,20 @@ pub mod msg {
     pub const WA_INACTIVE: usize = 0;
     pub const MK_CONTROL: usize = 0x0008;
     pub const MK_SHIFT: usize = 0x0004;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_image_is_opaque_and_has_the_asked_size() {
+        assert!(screen_image(Rect::default()).is_none());
+        // No picture without an interactive desktop (some build servers).
+        if let Some(img) = screen_image(Rect::from_xywh(0, 0, 40, 30)) {
+            assert_eq!((img.width, img.height), (40, 30));
+            assert_eq!(img.pixels.len(), 40 * 30 * 4);
+            assert!(img.pixels.chunks_exact(4).all(|p| p[3] == 255));
+        }
+    }
 }

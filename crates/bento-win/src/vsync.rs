@@ -103,6 +103,14 @@ fn run(s: &Shared, hwnd: Hwnd, msg: u32) {
     }
 }
 
+/// Blocks until what was drawn so far is on screen (the next composition
+/// pass, at most a few milliseconds).
+pub fn wait_composition() {
+    // SAFETY: no arguments; blocks the calling thread until DWM presents.
+    // https://learn.microsoft.com/windows/win32/api/dwmapi/nf-dwmapi-dwmflush
+    let _ = unsafe { DwmFlush() };
+}
+
 /// Blocks until the next composition pass. Falls back to a short sleep when
 /// composition is unavailable, or when it returns at once several times in a
 /// row (one quick return is normal when called just before a refresh).

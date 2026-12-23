@@ -19,7 +19,7 @@ use bento_render::fence::{
 use bento_win::Hwnd;
 use bento_win::desktop::DesktopLayer;
 use bento_win::dragdrop::{DragEvent, DropRegistration, take_dropped};
-use bento_win::gfx::{Gfx, RectF, Surface};
+use bento_win::gfx::{Canvas, Gfx, RectF, Surface};
 use bento_win::hooks::unpack_point;
 use bento_win::window::{self, Cursor, Font, Kind, Message, OwnedWindow, msg};
 
@@ -57,8 +57,9 @@ const HANDOFF_MS: u64 = 400;
 const HANDOFF_PAINT_MS: u64 = 20;
 /// Before a fence with icon copies rolls up, how long it waits at most for
 /// Explorer to move the real icons away (it takes 50 to 150 ms): until
-/// then it keeps its height, the copies over the real icons, which would
-/// otherwise stay visible under the rising bottom edge.
+/// then it keeps its height, under a picture of the screen taken before
+/// (see [`FenceUi::cover`]). The real icons would otherwise stay visible
+/// under the rising bottom edge.
 const CLEAR_MAX_MS: u64 = 250;
 /// Identifies a watch of the real icons (see [`App::watch_icons_painted`]).
 static PAINT_TOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
@@ -132,6 +133,12 @@ pub struct FenceUi {
     /// The animation waits for Explorer to move real icons away before it
     /// starts (see [`CLEAR_MAX_MS`]); no copy is drawn yet.
     held: bool,
+    /// While held: picture of the screen with the real icons, and the
+    /// position of its top-left corner. Drawn over them, it hides the
+    /// moment Explorer removes them, which nobody can time: the icons
+    /// would blink before their copies show. The copies cannot do it: over
+    /// the real icons, their shadows and soft edges look darker.
+    cover: Option<(Point, bento_core::image::Image)>,
     /// Free icons drawn as copies during this animation (key and home,
     /// see [`crate::sync::free_under`]), in `free_window`.
     free: Vec<(String, Point)>,
@@ -173,6 +180,14 @@ impl FenceUi {
     /// Copies of the free icons are drawn now.
     fn shows_free(&self) -> bool {
         !self.free.is_empty() && self.animating() && !self.held && !self.hidden
+    }
+
+    /// Picture drawn now over the real icons of the fence (`open` false,
+    /// about to roll up) or over the free icons it is about to cover.
+    fn shown_cover(&self, open: bool) -> Option<&(Point, bento_core::image::Image)> {
+        self.cover
+            .as_ref()
+            .filter(|_| self.held && self.anim.is_some() && self.shown_open == Some(open))
     }
 
     /// The mouse is over the fence.
@@ -284,6 +299,17 @@ fn ensure_surface(slot: &mut Option<Surface>, gfx: &Gfx, w: i32, h: i32, animati
     if !fits {
         *slot = Surface::with_capacity(gfx, w, h, animating.unwrap_or(h)).ok();
     }
+}
+
+/// Draws the screen picture `img` taken at `at`, in a window at `origin`.
+fn draw_cover(c: &mut Canvas<'_>, img: &bento_core::image::Image, at: Point, origin: Point) {
+    let r = RectF::xywh(
+        (at.x - origin.x) as f32,
+        (at.y - origin.y) as f32,
+        img.width as f32,
+        img.height as f32,
+    );
+    c.image(img, r, 1.0);
 }
 
 fn effective_style(app: &App, tab: Option<&Tab>) -> FenceStyle {
@@ -441,6 +467,7 @@ impl App {
             handoff: None,
             paint_token: 0,
             held: false,
+            cover: None,
             free: Vec::new(),
             free_window: None,
             free_surface: None,
@@ -525,6 +552,7 @@ impl App {
         let (mut start_anim, mut hold) = (false, false);
         if !animate {
             ui.anim = None;
+            ui.cover = None;
         } else if turning {
             // Real icons the copies replace are on screen (the fence icons
             // when it rolls up, the free icons it is about to cover when
@@ -532,6 +560,7 @@ impl App {
             // away.
             hold = ui.anim.is_none() && if open { !free.is_empty() } else { copies_ready };
             ui.held = hold;
+            ui.cover = None;
             ui.free = free;
             // Starts from the height shown now, so a reversal mid-way is
             // smooth too.
@@ -597,6 +626,7 @@ impl App {
             if self.fences[i].held && now >= a.start {
                 // Explorer did not tell in time: go on anyway.
                 self.fences[i].held = false;
+                self.fences[i].cover = None;
                 self.fences[i].paint_token = 0;
             }
             if a.done(now) {
@@ -647,9 +677,11 @@ impl App {
 
     /// Watches the list view until Explorer has moved away the real icons
     /// replaced by copies when fence `i` starts rolling (see
-    /// [`CLEAR_MAX_MS`]), then starts its animation.
+    /// [`CLEAR_MAX_MS`]), then starts its animation. Covers them meanwhile
+    /// (see [`FenceUi::cover`]): to call before they are asked to move.
     fn watch_icons_cleared(&mut self, i: usize) {
-        let places: Vec<Point> = if self.fences[i].shown_open == Some(true) {
+        let opening = self.fences[i].shown_open == Some(true);
+        let places: Vec<Point> = if opening {
             self.fences[i].free.iter().map(|(_, p)| *p).collect()
         } else {
             self.copy_targets(i).into_iter().map(|(_, p)| p).collect()
@@ -662,6 +694,15 @@ impl App {
             self.start_held_roll(i);
             return;
         };
+        let area = if opening {
+            self.free_bounds(i)
+        } else {
+            Some(self.fences[i].rect)
+        };
+        self.fences[i].cover =
+            area.and_then(|a| Some((a.origin(), bento_win::window::screen_image(a)?)));
+        self.render_frame(i);
+        self.render_free(i);
         let token = PAINT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.fences[i].paint_token = token;
         crate::worker::watch_icons_async(
@@ -676,23 +717,18 @@ impl App {
     }
 
     /// Starts now the animation of fence `i` waiting for real icons to
-    /// leave. The copies are shown first, then the list view is painted
-    /// without the real icons: the two are not seen together (the watch
-    /// left the screen as it was).
+    /// leave. The screen no longer shows them under the cover (the watch
+    /// made sure of it): the copies replace it in one go.
     fn start_held_roll(&mut self, i: usize) {
         let now = std::time::Instant::now();
         let f = &mut self.fences[i];
         f.held = false;
+        f.cover = None;
         if let Some(a) = f.anim.as_mut() {
             a.start = a.start.min(now);
         }
-        let area = f.full_rect;
         self.render_frame(i);
         self.render_free(i);
-        if let Some(listview) = self.layer.map(|l| l.listview) {
-            let origin = listview.client_origin();
-            listview.repaint_now(area.offset(-origin.x, -origin.y));
-        }
     }
 
     /// Copies left after the animation of fence `i` go: the real icons are
@@ -742,16 +778,8 @@ impl App {
             .collect()
     }
 
-    /// Draws the copies of the free icons of fence `i` below its moving
-    /// bottom edge, as if it slid over them, in a window of their own over
-    /// the desktop icons. While the fence waits for the real icons to
-    /// leave, the window is already shown, empty: shown later, it would
-    /// appear a screen refresh after them. Hidden when not needed.
-    fn render_free(&mut self, i: usize) {
-        let Some(layer) = self.layer else {
-            return;
-        };
-        let ui = &self.fences[i];
+    /// Screen area of the free icons drawn as copies with fence `i`.
+    fn free_bounds(&self, i: usize) -> Option<Rect> {
         let (cell, icon) = (self.spacing, self.icon_size);
         let area = |at: Point| {
             Rect::from_xywh(
@@ -761,14 +789,29 @@ impl App {
                 cell.height + 4,
             )
         };
-        let edge = ui.rect.bottom;
-        let draw = ui.shows_free();
-        let ready = ui.held && !ui.hidden;
-        let bounds = ui
+        self.fences[i]
             .free
             .iter()
             .map(|(_, p)| area(*p))
             .reduce(|a, b| a.union(&b))
+    }
+
+    /// Draws the copies of the free icons of fence `i` below its moving
+    /// bottom edge, as if it slid over them, in a window of their own over
+    /// the desktop icons. While the fence waits for the real icons to
+    /// leave, the window is already shown, with the cover of the free
+    /// icons if any: shown later, it would appear a screen refresh after
+    /// them. Hidden when not needed.
+    fn render_free(&mut self, i: usize) {
+        let Some(layer) = self.layer else {
+            return;
+        };
+        let ui = &self.fences[i];
+        let edge = ui.rect.bottom;
+        let draw = ui.shows_free();
+        let ready = ui.held && !ui.hidden;
+        let bounds = self
+            .free_bounds(i)
             .filter(|b| (draw || ready) && b.bottom > edge);
         let Some(bounds) = bounds else {
             if let Some(w) = &ui.free_window {
@@ -791,6 +834,7 @@ impl App {
         let font = &self.label_font;
         let gfx = &self.gfx;
         let ui = &mut self.fences[i];
+        let cover = ui.shown_cover(true).cloned();
         if ui.free_window.is_none() {
             match window::create(
                 CLASS_FENCE,
@@ -818,11 +862,13 @@ impl App {
         // Only below the edge: above it, the fence covers them.
         let clip = RectF::new(0.0, (edge - bounds.top).max(0) as f32, w as f32, h as f32);
         let res = s.draw(gfx, |c| {
+            c.push_clip(clip);
             if draw {
-                c.push_clip(clip);
                 draw_copies(c, &copies, &metrics, font);
-                c.pop_clip();
+            } else if let Some((at, img)) = &cover {
+                draw_cover(c, img, *at, bounds.origin());
             }
+            c.pop_clip();
         });
         let o = DesktopLayer::origin_of(layer.frame_parent);
         win.hwnd().set_rect(bounds.offset(-o.x, -o.y));
@@ -1161,6 +1207,8 @@ impl App {
         let label_font = &self.label_font;
         let gfx = &self.gfx;
         let ui = &mut self.fences[i];
+        let cover = ui.shown_cover(false).cloned();
+        let origin = ui.rect.origin();
         let (w, h) = (view.width, view.height);
         let animating = ui.anim.map(|_| ui.full_rect.height());
         ensure_surface(&mut ui.frame_surface, gfx, w, h, animating);
@@ -1168,6 +1216,11 @@ impl App {
             return false;
         };
         s.draw(gfx, |c| {
+            if let Some((at, img)) = &cover {
+                // The frame is in the picture too.
+                draw_cover(c, img, *at, origin);
+                return;
+            }
             if view.portal.is_some() {
                 let bv = BackdropView {
                     width: w,
@@ -1406,6 +1459,14 @@ impl App {
     }
 
     fn on_frame_move(&mut self, i: usize, local: Point, screen: Point) {
+        // The body of a frame lets the mouse through; its cover does not.
+        if self.fences[i].shown_cover(false).is_some()
+            && self
+                .frame_layout(i)
+                .is_some_and(|l| l.hit(local, false) == FrameHit::Body)
+        {
+            return;
+        }
         let f = &mut self.fences[i];
         if !f.hovered_frame {
             f.hovered_frame = true;
@@ -1689,6 +1750,9 @@ impl App {
         }
         if let Some(i) = self.fences.iter().position(|f| f.id == id) {
             self.fences[i].temp_open = false;
+            // The menu just closed must not be in the picture taken of the
+            // screen (see `FenceUi::cover`).
+            bento_win::vsync::wait_composition();
             self.update_fence_geometry(i);
             self.render_fence(i);
         }
