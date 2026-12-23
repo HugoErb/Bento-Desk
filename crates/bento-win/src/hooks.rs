@@ -39,24 +39,40 @@ unsafe extern "system" fn foreground_proc(
     }
 }
 
-/// Out-of-context hook on `EVENT_SYSTEM_FOREGROUND`, removed on drop.
+/// Out-of-context hook on a change of foreground window, removed on drop.
 /// The callback runs on the thread that installed the hook, from its
-/// message loop.
+/// message loop. It gets the window of the event, which is not always the
+/// one in front: ask [`crate::window::foreground_window`].
 #[derive(Debug)]
 pub struct ForegroundHook(HWINEVENTHOOK);
 
 impl ForegroundHook {
     pub fn install(cb: fn(Hwnd)) -> Result<ForegroundHook> {
+        Self::on_event(wm::EVENT_SYSTEM_FOREGROUND, 0, 0, cb)
+    }
+
+    /// Same callback when a window of the thread of `target` (the desktop
+    /// list view) gets the focus: Win+D brings the desktop to the front
+    /// without any `EVENT_SYSTEM_FOREGROUND`.
+    pub fn install_focus(target: Hwnd, cb: fn(Hwnd)) -> Result<ForegroundHook> {
+        let (pid, tid) = (target.process_id(), target.thread_id());
+        if tid == 0 {
+            return Err(WinError::Other("window without thread".into()));
+        }
+        Self::on_event(wm::EVENT_OBJECT_FOCUS, pid, tid, cb)
+    }
+
+    fn on_event(event: u32, pid: u32, tid: u32, cb: fn(Hwnd)) -> Result<ForegroundHook> {
         let _ = FOREGROUND_CB.set(cb);
         // SAFETY: out-of-context hook (no module), static callback.
         let h = unsafe {
             SetWinEventHook(
-                wm::EVENT_SYSTEM_FOREGROUND,
-                wm::EVENT_SYSTEM_FOREGROUND,
+                event,
+                event,
                 None,
                 Some(foreground_proc),
-                0,
-                0,
+                pid,
+                tid,
                 wm::WINEVENT_OUTOFCONTEXT,
             )
         };

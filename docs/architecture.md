@@ -144,7 +144,7 @@ Windows retire silencieusement un hook LL qui dépasse `LowLevelHooksTimeout`. C
 | Écrans qui s'allument en retard | Minuterie ponctuelle de 1,5 s après le dernier changement d'affichage (anti-rebond, puis plus de timer) |
 | Fond d'écran (Chameleon, flou) | `WM_SETTINGCHANGE` avec `SPI_SETDESKWALLPAPER` |
 | Thème clair/sombre | `WM_SETTINGCHANGE` « ImmersiveColorSet » |
-| Premier plan (activation du hook, mode jeu) | `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)` |
+| Premier plan (activation du hook, mode jeu) | `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)`, et `EVENT_OBJECT_FOCUS` limité au thread du bureau (Win+D) |
 | Fin d'un glisser d'icône | Bouton relâché vu par le hook, puis lecture des positions 100 ms plus tard (minuterie ponctuelle) et calcul du diff |
 
 ---
@@ -161,7 +161,7 @@ La `SysListView32` du bureau couvre tout l'écran. Elle reçoit tous les clics h
 
 ### 4.2 La solution : un hook LL à durée de vie courte
 
-1. `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)` signale chaque changement de fenêtre au premier plan.
+1. `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT)` signale chaque changement de fenêtre au premier plan. Win+D n'envoie pas cet événement pour le bureau : un second hook, `EVENT_OBJECT_FOCUS`, écoute le thread du bureau. Ces événements ne servent que de signal : l'état réel est lu avec `GetForegroundWindow`, y compris au démarrage.
 2. Si la fenêtre au premier plan est le bureau (`Progman`, `WorkerW` ou une fenêtre de l'app), le thread Input installe `WH_MOUSE_LL`.
 3. Dès qu'une autre fenêtre passe au premier plan, le hook est retiré.
 

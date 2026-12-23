@@ -245,6 +245,8 @@ pub struct App {
     pub fences: Vec<FenceUi>,
     pub hook: Option<MouseHookThread>,
     _fg_hook: Option<ForegroundHook>,
+    /// Focus given to the desktop, installed with each desktop layer.
+    focus_hook: Option<ForegroundHook>,
     /// Moves and resizes of the desktop list view (display transitions).
     desk_hook: Option<LocationHook>,
     pub desktop_fg: bool,
@@ -360,6 +362,7 @@ impl App {
             fences: Vec::new(),
             hook: None,
             _fg_hook: None,
+            focus_hook: None,
             desk_hook: None,
             desktop_fg: false,
             watchers: Vec::new(),
@@ -606,6 +609,10 @@ impl App {
                 tracing::info!("desktop layer: {:?}", layer.variant);
                 allow_mixed_dpi_hosting();
                 self.layer = Some(layer);
+                // Only changes are reported: the desktop may already be in
+                // front, at login for example.
+                self.desktop_fg = layer.is_desktop_window(window::foreground_window());
+                self.update_gestures();
                 self.retries = 0;
                 self.connected = false;
                 self.first_snapshot = true;
@@ -615,6 +622,11 @@ impl App {
                 match LocationHook::install(layer.listview, on_desk_location) {
                     Ok(h) => self.desk_hook = Some(h),
                     Err(e) => tracing::warn!("desktop location hook: {e}"),
+                }
+                self.focus_hook = None;
+                match ForegroundHook::install_focus(layer.listview, on_foreground) {
+                    Ok(h) => self.focus_hook = Some(h),
+                    Err(e) => tracing::warn!("desktop focus hook: {e}"),
                 }
                 self.watchers.clear();
                 for dir in bento_win::system::desktop_folders() {
@@ -654,6 +666,7 @@ impl App {
         self.edges.clear();
         self.layer = None;
         self.desk_hook = None;
+        self.focus_hook = None;
         // Windows keeps the icons hidden: the saved marker makes
         // `Reply::Connected` show them again.
         self.transition_hidden = false;
@@ -1471,7 +1484,12 @@ impl App {
 
     // ----- foreground and gestures --------------------------------------
 
-    fn on_foreground_change(&mut self, h: Hwnd) {
+    fn on_foreground_change(&mut self, event: Hwnd) {
+        // Leaving "Show desktop" reports the desktop after the window that
+        // is really in front: only trust the current state.
+        let h = Some(window::foreground_window())
+            .filter(|h| !h.is_null())
+            .unwrap_or(event);
         let own = h.process_id() == self.own_pid;
         let desktop = self.layer.is_some_and(|l| l.is_desktop_window(h));
         self.desktop_fg = desktop || (own && self.desktop_fg);
