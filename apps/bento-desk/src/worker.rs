@@ -460,6 +460,9 @@ impl Watch {
     }
 }
 
+/// Composition passes to wait for after a repaint of the list view.
+const REPAINT_PASSES: u32 = 3;
+
 /// Watches, on a new thread, until `watch` is seen in `listview`, then
 /// posts `msg` to `notify` with `token` and 1, or 0 at `timeout` or when
 /// the list view cannot be read. `area` (screen) holds every icon. Once
@@ -503,14 +506,15 @@ pub fn watch_icons_async(
                 std::thread::sleep(std::time::Duration::from_millis(5));
             };
             listview.repaint_now(client);
+            // The cover may only go once the screen has changed. What another
+            // process paints can miss a composition pass: without more passes, the
+            // icons would vanish for a frame.
+            for _ in 0..REPAINT_PASSES {
+                bento_win::vsync::wait_composition();
+            }
             let what = match watch {
-                // At once: the icons and their copies would show together.
                 Watch::Painted(_) => "painted",
-                Watch::Cleared(_) => {
-                    // The cover may only go once the screen has changed.
-                    bento_win::vsync::wait_composition();
-                    "cleared"
-                }
+                Watch::Cleared(_) => "cleared",
             };
             tracing::debug!(
                 "icons {what}: {seen} after {} ms",
