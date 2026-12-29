@@ -146,6 +146,31 @@ pub fn covered_homes(inp: &LayoutInput<'_>) -> BTreeMap<String, Point> {
     out
 }
 
+/// Icons among `keys`, in no fence, whose home is under one of `zones`: a
+/// fence hides them there even at rest, so nobody could ever see them.
+pub fn hidden_under<'a>(
+    inp: &LayoutInput<'_>,
+    zones: &[Rect],
+    keys: impl IntoIterator<Item = &'a String>,
+) -> Vec<String> {
+    let fenced: HashSet<&str> = inp.layout.fenced_items().map(String::as_str).collect();
+    keys.into_iter()
+        .filter(|k| !fenced.contains(k.as_str()))
+        .filter(|k| {
+            let home = match inp.covered.get(*k) {
+                Some(h) => *h,
+                None => match inp.items.get(*k) {
+                    Some(it) if !is_parked(&inp.virtual_screen, it.pos) => it.pos,
+                    _ => return false,
+                },
+            };
+            let area = icon_area(home, inp.desktop_spacing, inp.icon_size);
+            zones.iter().any(|z| z.intersects(&area))
+        })
+        .cloned()
+        .collect()
+}
+
 /// Positions given to Explorer for `count` icons of a tab laid out in
 /// `body`: (index in the tab, position) of the visible ones, then the
 /// indexes of the hidden ones. `shift` comes from [`icon_offset`].
@@ -784,6 +809,41 @@ mod tests {
             ..inp(&pl, &covered)
         };
         assert!(!covered_homes(&joined).contains_key("under"));
+    }
+
+    #[test]
+    fn icons_under_a_title_are_found() {
+        let l = layout(vec![fence(1, &["a"])]);
+        let items: BTreeMap<_, _> = [
+            item("a", 120, 105),
+            item("new", 150, 105),
+            item("below", 150, 200),
+            item("covered", 2500, 0),
+            item("parked", 2580, 0),
+        ]
+        .into_iter()
+        .collect();
+        let covered = [("covered".to_owned(), Point::new(200, 102))]
+            .into_iter()
+            .collect();
+        let inp = LayoutInput {
+            layout: &l,
+            placed: &[],
+            items: &items,
+            desktop_spacing: CELL,
+            spacing_percent: 100,
+            icon_size: 48,
+            virtual_screen: vs(),
+            park_free: false,
+            covered: &covered,
+            dragged: &HashSet::new(),
+        };
+        let title = Rect::from_xywh(100, 100, 300, 30);
+        assert_eq!(
+            hidden_under(&inp, &[title], items.keys()),
+            ["covered", "new"]
+        );
+        assert!(hidden_under(&inp, &[], items.keys()).is_empty());
     }
 
     #[test]

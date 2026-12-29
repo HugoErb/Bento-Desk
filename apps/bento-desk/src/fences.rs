@@ -259,6 +259,15 @@ impl FenceUi {
         }
     }
 
+    /// Rectangle when nobody uses the fence: its title only if it rolls up.
+    pub fn resting_rect(&self) -> Rect {
+        if self.rolled {
+            FrameMetrics::for_dpi(self.dpi).rolled(&self.full_rect)
+        } else {
+            self.full_rect
+        }
+    }
+
     /// Shows or hides both windows.
     pub fn apply_visibility(&mut self) {
         let show = self.visible && !self.hidden;

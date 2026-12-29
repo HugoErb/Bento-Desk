@@ -576,6 +576,12 @@ Doc : https://learn.microsoft.com/windows/win32/shell/taskbar
 
 Un dépôt sur la barre de titre arrive à l'`IDropTarget` de la fence. Dans le corps, la fenêtre est transparente : la liste d'icônes d'explorer reçoit le dépôt et l'app compare ensuite les positions. La position d'une icône ne suffit pas à désigner la fence : elle dépend de l'endroit où l'icône a été saisie, et les icônes déplacées ensemble gardent leurs écarts. La fence est donc celle qui se trouve sous le pointeur au relâchement. Elle est retenue aussitôt, car elle peut s'enrouler avant la lecture des positions. Toutes les icônes déplacées y entrent.
 
+Une fence enroulée se déploie quand des icônes glissées arrivent sur son titre. Elle peut alors recouvrir la place d'où vient une icône glissée, et la fence de départ peut s'enrouler dès le relâchement. Les icônes glissées sont donc connues dès leur arrivée sur un cadre (`IDropTarget::DragEnter`) et l'app ne les déplace pas avant d'avoir traité le dépôt : rangées hors de l'écran, elles passeraient pour des icônes libres recouvertes et le dépôt serait perdu. Au dépôt, explorer ramène parfois sur l'écran des icônes rangées : seules les icônes réellement glissées changent de fence, les autres reprennent leur place.
+
+Une fence verrouillée répond `DROPEFFECT_NONE` : le pointeur indique que le dépôt est impossible. Dans son corps, la liste d'icônes d'explorer reçoit quand même le dépôt : l'app remet les icônes à leur place. Dans les deux cas, et quand on tente de déplacer ou de redimensionner la fence, un cadenas tremble à côté de son titre.
+
+Explorer place souvent un nouveau fichier en haut à gauche du bureau, sous le titre d'une fence ancrée au bord. L'icône y resterait invisible : l'app la déplace vers une place libre, à sa création et au démarrage.
+
 Un dépôt sur une autre icône reste géré par Windows (déplacement dans un dossier, ouverture avec un programme).
 
 ### Taille des icônes et mise à l'échelle

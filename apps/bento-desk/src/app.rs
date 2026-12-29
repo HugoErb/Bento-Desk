@@ -1116,6 +1116,10 @@ impl App {
         if self.first_snapshot {
             self.first_snapshot = false;
             self.recover_parked_free_icons();
+            // Left under a title by an earlier version, or put there while
+            // Bento Desk was not running.
+            let keys: Vec<String> = self.items.keys().cloned().collect();
+            self.show_hidden_icons(&keys, false);
         } else {
             // Items that appeared since the last snapshot.
             let mut fresh: Vec<String> = self
@@ -1148,6 +1152,7 @@ impl App {
             fresh.sort();
             fresh.dedup();
             let now = bento_core::now_secs();
+            let mut free = Vec::new();
             for key in fresh {
                 let Some(item) = self.items.get(&key).cloned() else {
                     continue;
@@ -1174,8 +1179,11 @@ impl App {
                 {
                     list.push(key.clone());
                     changed = true;
+                } else {
+                    free.push(key);
                 }
             }
+            self.show_hidden_icons(&free, true);
             // Deleted items leave their fence.
             let gone: Vec<String> = self
                 .pending_deleted
@@ -1334,6 +1342,70 @@ impl App {
         self.state.parked_free_icons.clear();
         self.mark_dirty();
         if !moves.is_empty() {
+            self.worker.send(Cmd::Move(moves));
+        }
+    }
+
+    /// Moves the icons among `keys` that a fence would always hide to free
+    /// places of the desktop: those under the title of a fence that rolls
+    /// up, and with `any` those under a fence that stays open.
+    fn show_hidden_icons(&mut self, keys: &[String], any: bool) {
+        let zones: Vec<Rect> = self
+            .fences
+            .iter()
+            .filter(|f| f.visible && !f.hidden && (f.rolled || any))
+            .map(FenceUi::resting_rect)
+            .collect();
+        let placed = self.placed();
+        let Some(inp) = self.layout_input(&placed) else {
+            return;
+        };
+        let hidden = sync::hidden_under(&inp, &zones, keys);
+        if hidden.is_empty() {
+            return;
+        }
+        let vs = self.virtual_screen();
+        let cell = self.spacing;
+        // Explorer centers the image in its cell.
+        let dx = (cell.width - self.icon_size).max(0) / 2;
+        let home = |k: &String, it: &DeskItem| {
+            let covered = self.state.covered_free_icons.get(k);
+            covered.copied().unwrap_or(it.pos)
+        };
+        let mut occupied: Vec<Rect> = self
+            .items
+            .iter()
+            .filter(|(k, _)| !hidden.contains(k))
+            .map(|(k, it)| home(k, it))
+            .filter(|p| !bento_core::grid::is_parked(&vs, *p))
+            .map(|p| Rect::from_xywh(p.x - dx, p.y, cell.width, cell.height))
+            .chain(self.fences.iter().map(|f| f.full_rect))
+            .collect();
+        let mut moves = Vec::new();
+        for key in hidden {
+            let Some(it) = self.items.get(&key) else {
+                continue;
+            };
+            let at = Rect::from_xywh(home(&key, it).x, home(&key, it).y, cell.width, cell.height);
+            let work = bento_core::display::monitor_for_rect(&self.monitors, &at)
+                .map(|m| m.work)
+                .unwrap_or_default();
+            // No room left on this screen: it stays there.
+            let Some(slot) = sync::free_slots(work, cell, &occupied, 1).first().copied() else {
+                continue;
+            };
+            occupied.push(Rect::from_xywh(slot.x, slot.y, cell.width, cell.height));
+            moves.push((key, slot.offset(dx, 0)));
+        }
+        for (k, p) in &moves {
+            tracing::debug!("icon {k} was hidden under a fence: moved to {p:?}");
+            self.state.covered_free_icons.remove(k);
+            if let Some(it) = self.items.get_mut(k) {
+                it.pos = *p;
+            }
+        }
+        if !moves.is_empty() {
+            self.mark_dirty();
             self.worker.send(Cmd::Move(moves));
         }
     }
