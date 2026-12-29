@@ -264,17 +264,23 @@ pub fn moves(
         .collect()
 }
 
-/// Items whose position differs from what Bento Desk expected: they were
-/// moved by the user (drag and drop) or by Explorer.
+/// Items whose position differs from what Bento Desk expected, moved by the
+/// user (drag and drop): one of the `dragged` icons when they are known.
+/// Explorer may move others at the same time. A parked icon is hidden:
+/// nobody can drag it.
 pub fn moved_by_user(
     expected: &BTreeMap<String, Point>,
     items: &BTreeMap<String, DeskItem>,
+    vs: &Rect,
+    dragged: &HashSet<String>,
 ) -> Vec<(String, Point)> {
     items
         .iter()
+        .filter(|(k, _)| dragged.is_empty() || dragged.contains(*k))
         .filter(|(k, it)| {
             expected
                 .get(k.as_str())
+                .filter(|e| !is_parked(vs, **e))
                 .is_some_and(|e| (e.x - it.pos.x).abs() > 2 || (e.y - it.pos.y).abs() > 2)
         })
         .map(|(k, it)| (k.clone(), it.pos))
@@ -1094,9 +1100,38 @@ mod tests {
         expected.insert("a".to_owned(), Point::new(11, 10));
         expected.insert("b".to_owned(), Point::new(0, 0));
         assert_eq!(
-            moved_by_user(&expected, &items),
+            moved_by_user(&expected, &items, &vs(), &HashSet::new()),
             vec![("b".to_owned(), Point::new(200, 200))]
         );
+    }
+
+    /// Explorer sometimes brings back parked icons, or shifts others, when
+    /// icons are dropped: they were not dropped with them.
+    #[test]
+    fn icons_moved_by_explorer_do_not_follow_a_drop() {
+        let items: BTreeMap<_, _> = [
+            item("dropped", 300, 300),
+            item("parked", 400, 300),
+            item("shown", 500, 300),
+        ]
+        .into_iter()
+        .collect();
+        let expected: BTreeMap<_, _> = [
+            ("dropped".to_owned(), Point::new(900, 600)),
+            ("parked".to_owned(), Point::new(2500, 0)),
+            ("shown".to_owned(), Point::new(100, 300)),
+        ]
+        .into_iter()
+        .collect();
+        let keys = |dragged: &HashSet<String>| -> Vec<String> {
+            moved_by_user(&expected, &items, &vs(), dragged)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect()
+        };
+        assert_eq!(keys(&["dropped".to_owned()].into()), ["dropped"]);
+        // Dragged icons unknown: a hidden icon still cannot be one of them.
+        assert_eq!(keys(&HashSet::new()), ["dropped", "shown"]);
     }
 
     #[test]

@@ -297,7 +297,7 @@ pub struct App {
     press: Option<Point>,
     /// Fence over which dragged icons were just released, until their new
     /// positions are read.
-    dropped: Option<sync::DropSpot>,
+    pub dropped: Option<sync::DropSpot>,
     /// Icons being dragged, from their arrival over a frame until the drop is
     /// handled (see [`LayoutInput::dragged`]).
     pub dragged: HashSet<String>,
@@ -1209,11 +1209,11 @@ impl App {
                 self.dropped
             };
             let mut joining = Vec::new();
-            let moved = sync::moved_by_user(&self.expected, &self.items);
             let spacing = self.spacing;
             let pct = self.config.layout.icon_spacing;
             let icon = self.icon_size;
             let vs = self.virtual_screen();
+            let moved = sync::moved_by_user(&self.expected, &self.items, &vs, &self.dragged);
             let mut back = Vec::new();
             for (key, pos) in moved {
                 // Nobody drops an icon in the parking area beyond the right
@@ -1577,10 +1577,10 @@ impl App {
                         .is_none_or(|d| (d.x - p.x).abs() >= dx || (d.y - p.y).abs() >= dy)
                         && self.fences.iter().all(|f| f.drag.is_none());
                     if dragged {
-                        // Now: the fence may roll up before the check.
-                        self.dropped = sync::drop_spot(&self.placed(), p);
+                        self.record_drop(p);
+                    } else {
+                        self.set_timer(Timer::AfterDrag, 250);
                     }
-                    self.set_timer(Timer::AfterDrag, 250);
                 }
             }
             MouseEvent::RightDown => self.begin_rubber(p),
@@ -1589,6 +1589,13 @@ impl App {
             MouseEvent::Wheel(d) => self.on_body_wheel(p, d),
             MouseEvent::Hover(zone) => self.on_body_hover(zone.map(|z| z as usize)),
         }
+    }
+
+    /// Dragged icons were released at `p`: retains the fence now, as it may
+    /// roll up before the check of the new positions.
+    pub fn record_drop(&mut self, p: Point) {
+        self.dropped = sync::drop_spot(&self.placed(), p);
+        self.set_timer(Timer::AfterDrag, 250);
     }
 
     fn on_desktop_click(&mut self, p: Point) {

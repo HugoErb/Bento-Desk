@@ -1788,6 +1788,11 @@ impl App {
             self.drag_ended = None;
             return pending || !self.dragged.is_empty();
         }
+        if self.drag_ended.is_none() && self.dropped.is_none() {
+            // The mouse hook reports the release first, unless it was not
+            // installed: the desktop was not in front yet.
+            self.record_drop(p);
+        }
         let since = *self.drag_ended.get_or_insert(now);
         if now.saturating_duration_since(since).as_millis() < u128::from(DRAG_LOST_MS) {
             return true;
