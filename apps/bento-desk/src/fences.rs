@@ -13,7 +13,7 @@ use bento_core::settings::OpenTrigger;
 use bento_core::snap::{self, Edges, SnapConfig};
 use bento_render::copies::{CopyMetrics, IconCopy, draw_copies};
 use bento_render::fence::{
-    BackdropView, FrameHit, FrameLayout, FrameView, PortalHeader, ScrollView, TabView,
+    BackdropView, FrameHit, FrameLayout, FrameView, LockHint, PortalHeader, ScrollView, TabView,
     border_width, draw_backdrop, draw_frame, glow_follows_hover,
 };
 use bento_win::Hwnd;
@@ -32,6 +32,8 @@ pub enum DragKind {
     Pending(FrameHit),
     Move,
     Resize(Edges),
+    /// The fence is locked: nothing moves until the button is released.
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +51,9 @@ const COLLAPSE_POLL_MS: u32 = 40;
 /// Icons still marked as dragged this long after the button was released
 /// are not any more: the end of the drag was missed.
 const DRAG_LOST_MS: u64 = 2000;
+/// While icons are dragged over a locked fence, how often its padlock
+/// trembles again.
+const LOCK_AGAIN_MS: u128 = 900;
 /// After an animation with icon copies, how long the copies stay at most
 /// over the real icons, the time Explorer takes to put them in place and
 /// to read their images again when it had forgotten them (it then shows a
@@ -112,7 +117,7 @@ pub struct FenceUi {
     pub frame: OwnedWindow,
     back_surface: Option<Surface>,
     frame_surface: Option<Surface>,
-    _drop: Option<DropRegistration>,
+    drop: Option<DropRegistration>,
     layer: DesktopLayer,
     /// Displayed rectangle (title only when rolled up), screen pixels.
     pub rect: Rect,
@@ -156,6 +161,9 @@ pub struct FenceUi {
     pub mouse: Option<Point>,
     pub drag: Option<FrameDrag>,
     pub drop_tab: Option<usize>,
+    /// Padlock shown after a refused action: when it started, last state
+    /// drawn.
+    lock: Option<(std::time::Instant, LockHint)>,
     pub hidden: bool,
     pub visible: bool,
     pub portal: bool,
@@ -194,6 +202,11 @@ impl FenceUi {
         self.cover
             .as_ref()
             .filter(|_| shown && !self.hidden && cover_in_frame(self.held, open) == in_frame)
+    }
+
+    /// The padlock is shown (see [`App::show_lock`]).
+    pub fn shows_lock(&self) -> bool {
+        self.lock.is_some()
     }
 
     /// The mouse is over the fence.
@@ -408,6 +421,7 @@ impl App {
         }
         self.apply_chameleon();
         for i in 0..self.fences.len() {
+            self.update_drop_target(i);
             self.update_fence_geometry(i);
             self.render_fence(i);
             self.ensure_portal(i);
@@ -467,7 +481,7 @@ impl App {
             frame,
             back_surface: None,
             frame_surface: None,
-            _drop: drop,
+            drop,
             layer: *layer,
             rect,
             full_rect: rect,
@@ -491,6 +505,7 @@ impl App {
             mouse: None,
             drag: None,
             drop_tab: None,
+            lock: None,
             hidden: self.quick_hidden && !f.quick_hide_exempt,
             visible: true,
             portal,
@@ -624,6 +639,7 @@ impl App {
     /// refresh of the screen while one runs).
     pub fn step_roll_anims(&mut self) {
         let now = std::time::Instant::now();
+        let locks = self.step_locks(now);
         let (mut running, mut finished, mut handing_off) = (false, false, false);
         for i in 0..self.fences.len() {
             if let Some(until) = self.fences[i].handoff {
@@ -672,13 +688,46 @@ impl App {
         if running {
             // Icons follow the moving bottom edge.
             self.move_icons();
-        } else if !handing_off {
+        } else if !handing_off && !locks {
             self.stop_frames();
         }
         if finished {
             self.update_hit_data();
             self.relayout();
         }
+    }
+
+    /// Shows a trembling padlock next to the title of a locked fence which
+    /// just refused an action.
+    pub fn show_lock(&mut self, id: FenceId) {
+        let Some(i) = self.fences.iter().position(|f| f.id == id) else {
+            return;
+        };
+        let Some(hint) = LockHint::at(0.0) else {
+            return;
+        };
+        tracing::debug!("fence {id:?}: locked, action refused");
+        self.fences[i].lock = Some((std::time::Instant::now(), hint));
+        self.render_frame(i);
+        self.start_frames();
+    }
+
+    /// Advances the padlocks by one frame. Returns true while one is shown.
+    fn step_locks(&mut self, now: std::time::Instant) -> bool {
+        let mut shown = false;
+        for i in 0..self.fences.len() {
+            let Some((start, last)) = self.fences[i].lock else {
+                continue;
+            };
+            let ms = now.saturating_duration_since(start).as_secs_f32() * 1000.0;
+            let hint = LockHint::at(ms);
+            self.fences[i].lock = hint.map(|h| (start, h));
+            shown |= hint.is_some();
+            if hint != Some(last) {
+                self.render_frame(i);
+            }
+        }
+        shown
     }
 
     /// Explorer moved icons: copies waiting for the real icons go away once
@@ -1165,11 +1214,12 @@ impl App {
             })
             .collect();
         let hovered = ui.hovered();
-        let title_visible = match style.title_mode {
-            TitleMode::Always => true,
-            TitleMode::Hover => hovered || ui.rolled,
-            TitleMode::Never => ui.rolled,
-        };
+        let title_visible = ui.shows_lock()
+            || match style.title_mode {
+                TitleMode::Always => true,
+                TitleMode::Hover => hovered || ui.rolled,
+                TitleMode::Never => ui.rolled,
+            };
         let portal = match fence.active().map(|t| &t.content) {
             Some(TabContent::Portal { root, current, .. }) => Some(PortalHeader {
                 can_go_up: !current.is_empty() && current != root,
@@ -1217,6 +1267,7 @@ impl App {
             }),
             portal,
             drop_tab: ui.drop_tab,
+            lock: ui.lock.map(|(_, hint)| hint),
             accent,
         };
         let layout = FrameLayout::new(&view);
@@ -1354,6 +1405,7 @@ impl App {
             }),
             portal,
             drop_tab: None,
+            lock: None,
             accent: self.theme.accent,
         };
         Some(FrameLayout::new(&view))
@@ -1489,6 +1541,13 @@ impl App {
             .is_some_and(|f| f.locked)
     }
 
+    /// The mouse pointer tells whether icons can be dropped on fence `i`.
+    pub fn update_drop_target(&self, i: usize) {
+        if let Some(d) = &self.fences[i].drop {
+            d.set_accepts(!self.fence_locked(i));
+        }
+    }
+
     fn on_frame_move(&mut self, i: usize, local: Point, screen: Point) {
         // The body of a frame lets the mouse through; its cover does not.
         if self.fences[i].shown_cover(true).is_some()
@@ -1523,12 +1582,15 @@ impl App {
         let dy = screen.y - drag.start_mouse.y;
         let dpi = self.fences[i].dpi;
         let locked = self.fence_locked(i);
+        let far = dx.abs() + dy.abs() > 4;
         let kind = match drag.kind {
-            DragKind::Pending(FrameHit::Title | FrameHit::Tab(_))
-                if !locked && dx.abs() + dy.abs() > 4 =>
+            DragKind::Pending(FrameHit::Title | FrameHit::Tab(_) | FrameHit::Resize(_))
+                if locked && far =>
             {
-                DragKind::Move
+                self.show_lock(self.fences[i].id);
+                DragKind::Refused
             }
+            DragKind::Pending(FrameHit::Title | FrameHit::Tab(_)) if far => DragKind::Move,
             k => k,
         };
         let others: Vec<snap::Target> = self
@@ -1567,7 +1629,7 @@ impl App {
                 );
                 Some(snap::snap_resize(r, e, &others, &works, &cfg))
             }
-            DragKind::Pending(_) => None,
+            DragKind::Pending(_) | DragKind::Refused => None,
         };
         let f = &mut self.fences[i];
         if let Some(d) = f.drag.as_mut() {
@@ -1613,6 +1675,7 @@ impl App {
                 self.render_fence(i);
                 self.relayout();
             }
+            DragKind::Refused => {}
             DragKind::Pending(hit) => match hit {
                 FrameHit::Menu => {
                     let p = Point::new(
@@ -2056,12 +2119,21 @@ impl App {
             return;
         };
         let p = unpack_point(lparam);
-        // A locked fence accepts no drop.
-        let target = self
+        let over = self
             .fences
             .iter()
-            .position(|f| f.visible && f.rect.contains(p))
-            .filter(|&i| !self.fence_locked(i));
+            .position(|f| f.visible && f.rect.contains(p));
+        // A locked fence accepts no drop.
+        let locked = over.filter(|&i| self.fence_locked(i));
+        let target = over.filter(|_| locked.is_none());
+        if let Some(i) = locked
+            && matches!(ev, DragEvent::Enter | DragEvent::Over)
+            && self.fences[i]
+                .lock
+                .is_none_or(|(start, _)| start.elapsed().as_millis() >= LOCK_AGAIN_MS)
+        {
+            self.show_lock(self.fences[i].id);
+        }
         let tab_at = |app: &App, i: usize| -> Option<usize> {
             let l = app.frame_layout(i)?;
             let local = app.fences[i].local_mouse(p);

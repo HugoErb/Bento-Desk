@@ -9,4 +9,5 @@ pub const FOLDER: &str = "\u{E8B7}";
 pub const UP: &str = "\u{E74A}";
 pub const OPEN: &str = "\u{E8A7}";
 pub const HOME: &str = "\u{E80F}";
+pub const LOCK: &str = "\u{E72E}";
 pub const RADIO: &str = "\u{E915}";

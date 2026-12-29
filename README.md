@@ -10,7 +10,7 @@ Bento Desk never loads code into other processes. It has no shell extension and 
 - **Move and resize** with magnetism to screen edges and to other Bentos. With a gap of 0 px, two bordered Bentos share a single border line.
 - **Screen width**: one click sets a Bento to the full screen width, 1/2, 1/3, 2/3, 1/4 or 3/4, aligned on the nearest column so that several Bentos fill the screen exactly.
 - **Fit height to content**: an option per Bento. The height follows the icons added or removed, the width and the spacing, and never goes past the bottom of the screen.
-- **Lock**: a locked Bento cannot be moved, resized or merged, and icons cannot be added or removed.
+- **Lock**: a locked Bento cannot be moved, resized or merged, and icons cannot be added or removed. A padlock trembles next to its title when it refuses an action.
 - **Roll-up**: double-click the title to keep only the title bar. A rolled-up Bento opens on click or hover and rolls up again when the mouse leaves it, after an adjustable delay. The roll-up is animated at the screen refresh rate, with an adjustable duration (100 to 1000 ms), or instant. During the animation the icons are revealed or hidden pixel by pixel by the moving edge.
 - **Quick-hide**: hide all icons and Bentos with a keyboard shortcut, from the tray menu, or after a delay without activity. Each Bento can stay visible.
 - **Appearance**: color picker (saturation and brightness area, hue bar, hexadecimal field), presets including pure black, transparency, blurred wallpaper background, title color, background and alignment, font picker with search and preview, per Bento or globally. Copy and paste a style between Bentos. Follows the Windows light or dark theme and accent color.

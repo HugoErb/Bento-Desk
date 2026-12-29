@@ -420,20 +420,20 @@ pub fn apply_user_move(
     }
 }
 
-/// False when a user move would add an icon to, remove it from or reorder
-/// it inside a locked fence. The icon must then go back where it was.
+/// Locked fence that a user move would add an icon to, remove it from or
+/// reorder it inside, if any. The icon must then go back where it was.
 /// `target`: the fence the icon would join.
-pub fn move_allowed(layout: &Layout, key: &str, target: Option<FenceId>) -> bool {
-    let locked = |id: FenceId| layout.fence(id).is_some_and(|f| f.locked);
+pub fn refused_by(layout: &Layout, key: &str, target: Option<FenceId>) -> Option<FenceId> {
     let source = layout
         .pages
         .iter()
         .flat_map(|p| p.fences.iter())
         .find(|f| f.contains_item(key));
-    if source.is_some_and(|f| f.locked) {
-        return false;
-    }
-    !target.is_some_and(locked)
+    source
+        .into_iter()
+        .chain(target.and_then(|id| layout.fence(id)))
+        .find(|f| f.locked)
+        .map(|f| f.id)
 }
 
 /// Fence that should receive a new desktop item: first matching rule,
@@ -913,14 +913,14 @@ mod tests {
         ];
         // Out of the locked fence: refused.
         let at = |x, y| fence_at(&pl, Point::new(x, y), 48);
-        assert!(!move_allowed(&l, "a", at(900, 900)));
-        assert!(!move_allowed(&l, "a", at(510, 10)));
+        assert_eq!(refused_by(&l, "a", at(900, 900)), Some(FenceId(1)));
+        assert_eq!(refused_by(&l, "a", at(510, 10)), Some(FenceId(1)));
         // Into the locked fence: refused, from a fence or from the desktop.
-        assert!(!move_allowed(&l, "b", at(10, 10)));
-        assert!(!move_allowed(&l, "free", at(10, 10)));
+        assert_eq!(refused_by(&l, "b", at(10, 10)), Some(FenceId(1)));
+        assert_eq!(refused_by(&l, "free", at(10, 10)), Some(FenceId(1)));
         // Elsewhere: allowed.
-        assert!(move_allowed(&l, "b", at(900, 900)));
-        assert!(move_allowed(&l, "free", at(510, 10)));
+        assert_eq!(refused_by(&l, "b", at(900, 900)), None);
+        assert_eq!(refused_by(&l, "free", at(510, 10)), None);
         // New items never land in the locked fence.
         let (_, it) = item("new", 10, 10);
         assert_eq!(fence_for_new_item(&l, &[], false, &it, &pl, 48, 0), None);

@@ -1229,12 +1229,13 @@ impl App {
                     Some(s) => Some(s.fence),
                     None => sync::fence_at(&placed, pos, icon),
                 };
-                let allowed = self
+                let refused = self
                     .state
                     .layout(&self.layout_key)
-                    .is_none_or(|l| sync::move_allowed(l, &key, target));
-                if !allowed {
+                    .and_then(|l| sync::refused_by(l, &key, target));
+                if let Some(id) = refused {
                     // Locked fence: the icon returns where it was.
+                    self.show_lock(id);
                     if let Some(old) = self.expected.get(&key).copied()
                         && let Some(it) = self.items.get_mut(&key)
                     {
@@ -2050,7 +2051,7 @@ impl App {
             Timer::Startup => {}
             Timer::Frame => {
                 self.step_roll_anims();
-                if self.fences.iter().any(|f| f.animating()) {
+                if self.fences.iter().any(|f| f.animating() || f.shows_lock()) {
                     self.set_timer(Timer::Frame, 15);
                 }
             }

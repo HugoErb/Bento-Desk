@@ -8,7 +8,8 @@
 //! `DROPEFFECT_NONE` for the source.
 //! <https://learn.microsoft.com/windows/win32/api/oleidl/nn-oleidl-idroptarget>
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bento_core::geometry::Point;
 use windows::Win32::Foundation::POINTL;
@@ -72,6 +73,7 @@ pub fn take_dragged() -> Vec<String> {
 struct Target {
     notify: Hwnd,
     msg: u32,
+    accepts: Arc<AtomicBool>,
 }
 
 fn names(data: &IDataObject) -> Vec<String> {
@@ -103,6 +105,16 @@ impl Target {
         self.notify
             .post(self.msg, ev, pack_point(Point::new(pt.x, pt.y)));
     }
+
+    /// Effect shown by the mouse pointer. With `DROPEFFECT_NONE`, releasing
+    /// the button sends `DragLeave` instead of `Drop`.
+    fn effect(&self) -> DROPEFFECT {
+        if self.accepts.load(Ordering::Relaxed) {
+            DROPEFFECT_MOVE
+        } else {
+            DROPEFFECT_NONE
+        }
+    }
 }
 
 impl IDropTarget_Impl for Target_Impl {
@@ -115,7 +127,7 @@ impl IDropTarget_Impl for Target_Impl {
     ) -> windows::core::Result<()> {
         if !effect.is_null() {
             // SAFETY: OLE passes a valid in/out pointer.
-            unsafe { *effect = DROPEFFECT_MOVE };
+            unsafe { *effect = self.effect() };
         }
         if let Some(d) = data.as_ref() {
             let n = names(d);
@@ -135,7 +147,7 @@ impl IDropTarget_Impl for Target_Impl {
     ) -> windows::core::Result<()> {
         if !effect.is_null() {
             // SAFETY: as above.
-            unsafe { *effect = DROPEFFECT_MOVE };
+            unsafe { *effect = self.effect() };
         }
         self.post(2, pt);
         Ok(())
@@ -171,26 +183,41 @@ impl IDropTarget_Impl for Target_Impl {
 
 /// Drop target registration, revoked on drop.
 #[derive(Debug)]
-pub struct DropRegistration(Hwnd);
+pub struct DropRegistration {
+    hwnd: Hwnd,
+    accepts: Arc<AtomicBool>,
+}
 
 impl DropRegistration {
     /// Registers `hwnd` (a window of this thread, OLE initialized).
     /// Notifications go to `notify` as `msg` (wparam = [`DragEvent`] code,
     /// lparam = packed screen point).
     pub fn register(hwnd: Hwnd, notify: Hwnd, msg: u32) -> Result<DropRegistration> {
-        let target: IDropTarget = Target { notify, msg }.into();
+        let accepts = Arc::new(AtomicBool::new(true));
+        let target: IDropTarget = Target {
+            notify,
+            msg,
+            accepts: accepts.clone(),
+        }
+        .into();
         // SAFETY: the window belongs to this thread and OLE is initialized
         // (ComApartment::ole_sta). OLE keeps its own reference.
         unsafe { RegisterDragDrop(hwnd.raw(), &target) }.ctx("RegisterDragDrop")?;
-        Ok(DropRegistration(hwnd))
+        Ok(DropRegistration { hwnd, accepts })
+    }
+
+    /// False: the pointer shows that nothing can be dropped here, and no
+    /// [`DragEvent::Drop`] comes. The other notifications still do.
+    pub fn set_accepts(&self, accepts: bool) {
+        self.accepts.store(accepts, Ordering::Relaxed);
     }
 }
 
 impl Drop for DropRegistration {
     fn drop(&mut self) {
-        if self.0.exists() {
+        if self.hwnd.exists() {
             // SAFETY: same window as the registration.
-            let _ = unsafe { RevokeDragDrop(self.0.raw()) };
+            let _ = unsafe { RevokeDragDrop(self.hwnd.raw()) };
         }
     }
 }

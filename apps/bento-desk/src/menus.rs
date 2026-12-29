@@ -530,6 +530,7 @@ impl App {
                 }
                 self.mark_dirty();
                 if let Some(i) = self.fences.iter().position(|f| f.id == id) {
+                    self.update_drop_target(i);
                     self.render_frame(i);
                 }
             }

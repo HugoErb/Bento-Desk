@@ -59,7 +59,43 @@ pub struct FrameView<'a> {
     pub scroll: Option<ScrollView>,
     pub portal: Option<PortalHeader>,
     pub drop_tab: Option<usize>,
+    pub lock: Option<LockHint>,
     pub accent: Rgba,
+}
+
+/// Padlock shown next to the title when a locked fence refuses an action.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LockHint {
+    /// Horizontal shift, DIP.
+    pub dx: f32,
+    /// Opacity, 0 to 1.
+    pub opacity: f32,
+}
+
+/// The padlock trembles, stays still, then fades out (milliseconds).
+const LOCK_SHAKE: f32 = 500.0;
+const LOCK_FADE: f32 = 250.0;
+const LOCK_SHOWN: f32 = 1500.0;
+/// Period (milliseconds) and first swing (DIP) of the tremor.
+const LOCK_PERIOD: f32 = 100.0;
+const LOCK_SWING: f32 = 3.0;
+
+impl LockHint {
+    /// Padlock `ms` milliseconds after the refusal, `None` once gone.
+    pub fn at(ms: f32) -> Option<LockHint> {
+        if ms >= LOCK_SHOWN {
+            return None;
+        }
+        let dx = if ms < LOCK_SHAKE {
+            (ms / LOCK_PERIOD * std::f32::consts::TAU).sin() * LOCK_SWING * (1.0 - ms / LOCK_SHAKE)
+        } else {
+            0.0
+        };
+        Some(LockHint {
+            dx,
+            opacity: ((LOCK_SHOWN - ms) / LOCK_FADE).min(1.0),
+        })
+    }
 }
 
 /// Region of a frame under a point.
@@ -252,6 +288,70 @@ fn title_placement(l: &FrameLayout, align: TitleAlign) -> (Rect, Align) {
     }
 }
 
+/// Places a padlock `size` wide next to a title `text` wide drawn in `area`:
+/// after it, before it when aligned to the right, without moving the title.
+/// The padlock may go up to `limit` on the right; a title too long for both
+/// is shortened. Returns the area left to the title and the padlock.
+fn lock_placement(
+    area: RectF,
+    align: Align,
+    text: f32,
+    size: f32,
+    gap: f32,
+    limit: f32,
+) -> (RectF, RectF) {
+    if align == Align::Right {
+        let x = (area.right - text - gap - size).max(area.left);
+        let title = RectF::new(
+            (x + size + gap).min(area.right),
+            area.top,
+            area.right,
+            area.bottom,
+        );
+        return (title, RectF::new(x, area.top, x + size, area.bottom));
+    }
+    let text = text.min(area.width());
+    let end = match align {
+        Align::Center => (area.left + area.right + text) / 2.0,
+        _ => area.left + text,
+    };
+    let x = (end + gap).min(limit - size).max(area.left);
+    let title = if x < end + gap {
+        RectF::new(area.left, area.top, (x - gap).max(area.left), area.bottom)
+    } else {
+        area
+    };
+    (title, RectF::new(x, area.top, x + size, area.bottom))
+}
+
+/// Draws a title in `area`, with the padlock of `v` next to it if any (see
+/// [`lock_placement`]).
+fn draw_title(
+    c: &mut Canvas<'_>,
+    v: &FrameView<'_>,
+    title: &str,
+    area: RectF,
+    st: &TextStyle,
+    limit: f32,
+) {
+    let Some(lock) = v.lock else {
+        c.text(title, area, st);
+        return;
+    };
+    let s = scale(v.dpi);
+    let size = st.size;
+    let (text, _) = c.gfx().measure(title, st, 10_000.0);
+    let (area, at) = lock_placement(area, st.align, text.ceil(), size, 6.0 * s, limit);
+    c.text(title, area, st);
+    let alpha = f32::from(st.color.a) * lock.opacity;
+    let mut icon = TextStyle::new(ICON_FONT, size, st.color.with_alpha(alpha as u8));
+    icon.align = Align::Center;
+    let dx = lock.dx * s;
+    // Wider than the glyph, which would be trimmed otherwise.
+    let r = RectF::new(at.left - size + dx, at.top, at.right + size + dx, at.bottom);
+    c.text(icons::LOCK, r, &icon);
+}
+
 /// Draws a frame. `hover` is the local cursor position when hovered.
 pub fn draw_frame(c: &mut Canvas<'_>, v: &FrameView<'_>, l: &FrameLayout, hover: Option<Point>) {
     let s = scale(v.dpi);
@@ -318,7 +418,8 @@ pub fn draw_frame(c: &mut Canvas<'_>, v: &FrameView<'_>, l: &FrameLayout, hover:
             let (area, align) = title_placement(l, v.style.title_align);
             let mut ts = st.clone();
             ts.align = align;
-            c.text(title_txt, RectF::from(area), &ts);
+            let limit = l.title_text.right as f32;
+            draw_title(c, v, title_txt, RectF::from(area), &ts, limit);
         } else {
             for (i, (r, t)) in l.tabs.iter().zip(&v.tabs).enumerate() {
                 let rf = RectF::from(*r);
@@ -332,7 +433,12 @@ pub fn draw_frame(c: &mut Canvas<'_>, v: &FrameView<'_>, l: &FrameLayout, hover:
                 ts.color = title_color(v.style, t.color);
                 ts.align = Align::Center;
                 ts.bold = active;
-                c.text(&t.title, rf.inset(4.0 * s), &ts);
+                let area = rf.inset(4.0 * s);
+                if active {
+                    draw_title(c, v, &t.title, area, &ts, area.right);
+                } else {
+                    c.text(&t.title, area, &ts);
+                }
             }
         }
         let hov = |r: Rect| hover.is_some_and(|p| r.contains(p));
@@ -644,6 +750,7 @@ mod tests {
                 show_folder_icon: true,
             }),
             drop_tab: None,
+            lock: None,
             accent: Rgba::WHITE,
         }
     }
@@ -676,6 +783,45 @@ mod tests {
             l.hit(Point::new(285, 40), false),
             FrameHit::ScrollUp
         ));
+    }
+
+    #[test]
+    fn padlock_trembles_then_fades() {
+        // Both ways, less and less.
+        let dx = |ms| LockHint::at(ms).unwrap().dx;
+        assert!(dx(25.0) > 2.0 && dx(75.0) < -2.0);
+        assert!(dx(425.0).abs() < dx(25.0) / 2.0);
+        assert_eq!(dx(900.0), 0.0);
+        let opacity = |ms| LockHint::at(ms).unwrap().opacity;
+        assert_eq!(opacity(0.0), 1.0);
+        assert_eq!(opacity(1200.0), 1.0);
+        assert!(opacity(1400.0) < 0.5);
+        assert_eq!(LockHint::at(1500.0), None);
+    }
+
+    #[test]
+    fn padlock_next_to_the_title() {
+        let area = RectF::new(10.0, 0.0, 210.0, 30.0);
+        let place = |align, text| lock_placement(area, align, text, 16.0, 4.0, 230.0);
+        // After the title, which stays where it is.
+        let (title, lock) = place(Align::Left, 100.0);
+        assert_eq!((title.left, title.right), (10.0, 210.0));
+        assert_eq!((lock.left, lock.right), (114.0, 130.0));
+        let (title, lock) = place(Align::Center, 100.0);
+        assert_eq!((title.left, title.right), (10.0, 210.0));
+        assert_eq!(lock.left, 164.0);
+        // Before a title aligned to the right.
+        let (title, lock) = place(Align::Right, 100.0);
+        assert_eq!(title.right, 210.0);
+        assert_eq!((lock.left, lock.right), (90.0, 106.0));
+        // Too long: the title is shortened, the padlock stays inside.
+        for align in [Align::Left, Align::Center] {
+            let (title, lock) = lock_placement(area, align, 500.0, 16.0, 4.0, 210.0);
+            assert_eq!(lock.right, 210.0);
+            assert_eq!(title.right, 190.0);
+        }
+        let (title, lock) = place(Align::Right, 500.0);
+        assert_eq!((lock.left, title.left), (10.0, 30.0));
     }
 
     #[test]

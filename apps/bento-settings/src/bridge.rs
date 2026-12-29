@@ -829,6 +829,7 @@ fn draw_preview(
         scroll: None,
         portal: None,
         drop_tab: None,
+        lock: None,
         accent,
     };
     let layout = FrameLayout::new(&frame);
