@@ -18,7 +18,7 @@ use bento_render::fence::{
 };
 use bento_win::Hwnd;
 use bento_win::desktop::DesktopLayer;
-use bento_win::dragdrop::{DragEvent, DropRegistration, take_dropped};
+use bento_win::dragdrop::{DragEvent, DropRegistration, take_dragged, take_dropped};
 use bento_win::gfx::{Canvas, Gfx, RectF, Surface};
 use bento_win::hooks::unpack_point;
 use bento_win::window::{self, Cursor, Font, Kind, Message, OwnedWindow, msg};
@@ -46,6 +46,9 @@ const ROLL_ANIM_MIN_MS: u32 = 50;
 const ROLL_ANIM_MAX_MS: u32 = 2000;
 /// While a fence is temporarily open, how often the pointer is checked.
 const COLLAPSE_POLL_MS: u32 = 40;
+/// Icons still marked as dragged this long after the button was released
+/// are not any more: the end of the drag was missed.
+const DRAG_LOST_MS: u64 = 2000;
 /// After an animation with icon copies, how long the copies stay at most
 /// over the real icons, the time Explorer takes to put them in place and
 /// to read their images again when it had forgotten them (it then shows a
@@ -1670,15 +1673,16 @@ impl App {
     /// Rolls temporarily opened fences up again once the pointer left them
     /// for the configured delay. They stay open during a drag or while a
     /// menu is shown. Polls while any fence is temporarily open, so a
-    /// missed mouse-leave notification cannot keep one open.
+    /// missed mouse-leave notification cannot keep one open. Also ends the
+    /// feedback of a drag, which nobody reports over the body of a fence.
     pub fn check_collapse(&mut self) {
         let p = bento_win::input::cursor_pos();
-        let busy =
-            self.popup.is_some() || self.edit.is_some() || bento_win::input::left_button_down();
+        let pressed = bento_win::input::left_button_down();
+        let busy = self.popup.is_some() || self.edit.is_some() || pressed;
         let delay =
             std::time::Duration::from_millis(u64::from(self.config.rollup.collapse_delay_ms));
         let now = std::time::Instant::now();
-        let mut pending = false;
+        let mut pending = self.check_drag(pressed, p, now);
         for i in 0..self.fences.len() {
             if !self.fences[i].temp_open {
                 continue;
@@ -1699,6 +1703,36 @@ impl App {
         if pending {
             self.set_timer(Timer::Collapse, COLLAPSE_POLL_MS);
         }
+    }
+
+    /// Removes the drop highlight once the button is released or the pointer
+    /// left the fence, and forgets icons whose drag ended unnoticed. Returns
+    /// true while there is something left to check.
+    fn check_drag(&mut self, pressed: bool, p: Point, now: std::time::Instant) -> bool {
+        let mut pending = false;
+        for i in 0..self.fences.len() {
+            if self.fences[i].drop_tab.is_none() {
+                continue;
+            }
+            if pressed && self.pointer_over(i, p) {
+                pending = true;
+            } else {
+                self.fences[i].drop_tab = None;
+                self.render_fence(i);
+            }
+        }
+        if pressed || self.dragged.is_empty() {
+            self.drag_ended = None;
+            return pending || !self.dragged.is_empty();
+        }
+        let since = *self.drag_ended.get_or_insert(now);
+        if now.saturating_duration_since(since).as_millis() < u128::from(DRAG_LOST_MS) {
+            return true;
+        }
+        self.drag_ended = None;
+        self.dragged.clear();
+        self.relayout();
+        pending
     }
 
     pub fn on_body_hover(&mut self, zone: Option<usize>) {
@@ -2039,6 +2073,14 @@ impl App {
                     .map(|f| f.active_tab),
             }
         };
+        if ev == DragEvent::Enter {
+            self.dragged = take_dragged()
+                .into_iter()
+                .filter(|k| self.items.contains_key(k))
+                .collect();
+            tracing::debug!("{} icons dragged over a fence", self.dragged.len());
+            self.set_timer(Timer::Collapse, COLLAPSE_POLL_MS);
+        }
         match ev {
             DragEvent::Enter | DragEvent::Over => {
                 for i in 0..self.fences.len() {
@@ -2049,7 +2091,7 @@ impl App {
                     };
                     if self.fences[i].drop_tab != want {
                         self.fences[i].drop_tab = want;
-                        self.render_frame(i);
+                        self.render_fence(i);
                     }
                 }
                 // Hovering a rolled fence during a drag opens it.
@@ -2061,14 +2103,27 @@ impl App {
                 }
             }
             DragEvent::Leave => {
+                // Into the body, which lets the mouse through: the icons can
+                // still be dropped, in the active tab (see `check_drag`).
+                let at = bento_win::input::cursor_pos();
+                let pressed = bento_win::input::left_button_down();
                 for i in 0..self.fences.len() {
-                    if self.fences[i].drop_tab.take().is_some() {
-                        self.render_frame(i);
+                    if self.fences[i].drop_tab.is_none() {
+                        continue;
                     }
+                    let inside = pressed && self.pointer_over(i, at);
+                    let id = self.fences[i].id;
+                    self.fences[i].drop_tab = self
+                        .layout()
+                        .and_then(|l| l.fence(id))
+                        .filter(|_| inside)
+                        .map(|f| f.active_tab);
+                    self.render_fence(i);
                 }
             }
             DragEvent::Drop => {
                 let keys = take_dropped();
+                self.dragged.clear();
                 let Some(i) = target else { return };
                 let tab = tab_at(self, i).unwrap_or(0);
                 self.fences[i].drop_tab = None;
@@ -2079,7 +2134,7 @@ impl App {
                 if on_portal_body {
                     let (ctrl, shift) = bento_win::dragdrop::dropped_keys();
                     self.portal_drop(i, keys, ctrl, shift);
-                    self.render_frame(i);
+                    self.render_fence(i);
                     return;
                 }
                 let id = self.fences[i].id;
@@ -2089,7 +2144,7 @@ impl App {
                     .filter(|k| self.items.contains_key(k) && !self.in_locked_fence(k))
                     .collect();
                 if known.is_empty() {
-                    self.render_frame(i);
+                    self.render_fence(i);
                     return;
                 }
                 for l in &mut self.state.layouts {
@@ -2109,7 +2164,7 @@ impl App {
                 }
                 self.sort_all_tabs();
                 self.mark_dirty();
-                self.render_frame(i);
+                self.render_fence(i);
                 self.relayout();
             }
         }

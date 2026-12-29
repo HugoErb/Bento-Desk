@@ -54,6 +54,9 @@ pub struct LayoutInput<'a> {
     /// Home position of the free icons hidden under a fence (see
     /// [`covered_homes`]).
     pub covered: &'a BTreeMap<String, Point>,
+    /// Icons being dragged, until the drop is handled. Explorer alone moves
+    /// them: a fence that opens or rolls up meanwhile leaves them in place.
+    pub dragged: &'a HashSet<String>,
 }
 
 /// Area drawn by a desktop icon whose image starts at `pos`: the image,
@@ -97,7 +100,7 @@ pub fn free_under(
     };
     inp.items
         .iter()
-        .filter(|(key, _)| !fenced.contains(key.as_str()))
+        .filter(|(key, _)| !fenced.contains(key.as_str()) && !inp.dragged.contains(*key))
         .filter_map(|(key, it)| {
             let home = match inp.covered.get(key) {
                 Some(h) => *h,
@@ -128,7 +131,7 @@ pub fn covered_homes(inp: &LayoutInput<'_>) -> BTreeMap<String, Point> {
         }
     }
     for (key, it) in inp.items {
-        if fenced.contains(key.as_str()) {
+        if fenced.contains(key.as_str()) || inp.dragged.contains(key) {
             continue;
         }
         let home = match inp.covered.get(key) {
@@ -164,7 +167,7 @@ pub fn tab_positions(
 }
 
 /// Where every fenced (or parked) icon must be. Free icons are absent
-/// unless `park_free` is set.
+/// unless `park_free` is set, dragged ones always are.
 pub fn targets(inp: &LayoutInput<'_>) -> BTreeMap<String, Point> {
     let cell = fence_cell(inp.desktop_spacing, inp.spacing_percent);
     let shift = icon_offset(cell, inp.desktop_spacing, inp.icon_size);
@@ -245,6 +248,7 @@ pub fn targets(inp: &LayoutInput<'_>) -> BTreeMap<String, Point> {
             park(key, &mut out);
         }
     }
+    out.retain(|k, _| !inp.dragged.contains(k));
     out
 }
 
@@ -499,6 +503,7 @@ mod tests {
     use bento_core::model::{Fence, Page, Tab, TabContent, TabId};
 
     const CELL: Size = Size::new(80, 100);
+    static NO_DRAG: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
 
     fn item(key: &str, x: i32, y: i32) -> (String, DeskItem) {
         (
@@ -574,6 +579,7 @@ mod tests {
             virtual_screen: vs(),
             park_free: false,
             covered: &BTreeMap::new(),
+            dragged: &HashSet::new(),
         };
         let t = targets(&inp);
         assert_eq!(t["a"], Point::new(100, 100));
@@ -606,6 +612,7 @@ mod tests {
                 virtual_screen: vs(),
                 park_free: false,
                 covered: &BTreeMap::new(),
+                dragged: &HashSet::new(),
             };
             targets(&inp)
         };
@@ -639,6 +646,7 @@ mod tests {
             virtual_screen: vs(),
             park_free: false,
             covered: &BTreeMap::new(),
+            dragged: &HashSet::new(),
         };
         let t = targets(&inp);
         // 3 cells of 115 px in 400 px: 27 px of slack each side, then the
@@ -679,6 +687,7 @@ mod tests {
             virtual_screen: vs(),
             park_free: true,
             covered: &BTreeMap::new(),
+            dragged: &HashSet::new(),
         };
         let t = targets(&inp);
         assert!(t.values().all(|p| p.x >= 1920));
@@ -715,6 +724,7 @@ mod tests {
                 virtual_screen: vs(),
                 park_free: false,
                 covered,
+                dragged: NO_DRAG.get_or_init(HashSet::new),
             }
         }
         let inp = |pl, covered| inp(&l, &items, pl, covered);
@@ -804,6 +814,7 @@ mod tests {
             virtual_screen: vs(),
             park_free: false,
             covered: &covered,
+            dragged: &HashSet::new(),
         };
         let mut found = free_under(&inp, FenceId(1), full, rolled);
         found.sort_by(|a, b| a.0.cmp(&b.0));
@@ -817,6 +828,78 @@ mod tests {
                 ("inside".to_owned(), Point::new(150, 200)),
             ]
         );
+    }
+
+    /// A free icon dragged into the fence that opens over its place.
+    #[test]
+    fn dragged_icon_is_not_hidden_by_the_fence_opening_over_it() {
+        let l = layout(vec![fence(1, &["a"])]);
+        let items: BTreeMap<_, _> = [item("a", 0, 0), item("new", 150, 200)]
+            .into_iter()
+            .collect();
+        let pl = [placed(1, Rect::from_xywh(100, 100, 300, 300))];
+        let dragged: HashSet<String> = ["new".to_owned()].into_iter().collect();
+        let covered = BTreeMap::new();
+        let inp = LayoutInput {
+            layout: &l,
+            placed: &pl,
+            items: &items,
+            desktop_spacing: CELL,
+            spacing_percent: 100,
+            icon_size: 48,
+            virtual_screen: vs(),
+            park_free: false,
+            covered: &covered,
+            dragged: &dragged,
+        };
+        assert!(!targets(&inp).contains_key("new"));
+        assert!(covered_homes(&inp).is_empty());
+        let rolled = Rect::from_xywh(100, 100, 300, 30);
+        assert!(free_under(&inp, FenceId(1), pl[0].rect, rolled).is_empty());
+        // The drag is over without a drop in the fence: hidden as usual.
+        let over = LayoutInput {
+            dragged: &HashSet::new(),
+            ..inp
+        };
+        assert!(targets(&over)["new"].x >= 1920);
+    }
+
+    /// An icon dragged from a fence that rolls up as soon as the button is
+    /// released, before the new positions are read.
+    #[test]
+    fn dragged_icon_is_not_parked_with_the_fence_it_leaves() {
+        let l = layout(vec![fence(1, &["a", "b", "c"]), fence(2, &[])]);
+        let items: BTreeMap<_, _> = [item("a", 0, 0), item("b", 80, 0), item("c", 160, 0)]
+            .into_iter()
+            .collect();
+        let dragged: HashSet<String> = ["b".to_owned()].into_iter().collect();
+        let covered = BTreeMap::new();
+        let run = |p: Placed| {
+            let pl = [p];
+            targets(&LayoutInput {
+                layout: &l,
+                placed: &pl,
+                items: &items,
+                desktop_spacing: CELL,
+                spacing_percent: 100,
+                icon_size: CELL.width,
+                virtual_screen: vs(),
+                park_free: false,
+                covered: &covered,
+                dragged: &dragged,
+            })
+        };
+        let open = placed(1, Rect::from_xywh(0, 0, 400, 200));
+        // Its cell stays empty: the other icons do not move.
+        let t = run(open);
+        assert!(!t.contains_key("b"));
+        assert_eq!(t["c"], Point::new(160, 0));
+        let mut rolled = open;
+        rolled.rolled = true;
+        rolled.body = Rect::default();
+        let t = run(rolled);
+        assert!(!t.contains_key("b"));
+        assert!(t["a"].x >= 1920 && t["c"].x >= 1920);
     }
 
     #[test]

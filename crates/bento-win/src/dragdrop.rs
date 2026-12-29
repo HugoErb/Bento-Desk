@@ -50,10 +50,19 @@ impl DragEvent {
 }
 
 static DROPPED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static DRAGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Parsing names of the last dropped items.
 pub fn take_dropped() -> Vec<String> {
     DROPPED
+        .lock()
+        .map(|mut v| std::mem::take(&mut *v))
+        .unwrap_or_default()
+}
+
+/// Parsing names of the items of the last [`DragEvent::Enter`].
+pub fn take_dragged() -> Vec<String> {
+    DRAGGED
         .lock()
         .map(|mut v| std::mem::take(&mut *v))
         .unwrap_or_default()
@@ -99,7 +108,7 @@ impl Target {
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(
         &self,
-        _data: Ref<IDataObject>,
+        data: Ref<IDataObject>,
         _keys: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         effect: *mut DROPEFFECT,
@@ -107,6 +116,12 @@ impl IDropTarget_Impl for Target_Impl {
         if !effect.is_null() {
             // SAFETY: OLE passes a valid in/out pointer.
             unsafe { *effect = DROPEFFECT_MOVE };
+        }
+        if let Some(d) = data.as_ref() {
+            let n = names(d);
+            if let Ok(mut v) = DRAGGED.lock() {
+                *v = n;
+            }
         }
         self.post(1, pt);
         Ok(())

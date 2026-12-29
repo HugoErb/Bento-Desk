@@ -298,6 +298,11 @@ pub struct App {
     /// Fence over which dragged icons were just released, until their new
     /// positions are read.
     dropped: Option<sync::DropSpot>,
+    /// Icons being dragged, from their arrival over a frame until the drop is
+    /// handled (see [`LayoutInput::dragged`]).
+    pub dragged: HashSet<String>,
+    /// The button was seen released with icons still marked as dragged.
+    pub drag_ended: Option<std::time::Instant>,
     /// End of the fast resync phase (tick, ms), see [`RESYNC_FAST_SPAN`].
     pub resync_until: u64,
     /// Next entry of [`RESYNC_DELAYS`] after the fast phase.
@@ -411,6 +416,8 @@ impl App {
             check_user_moves: false,
             press: None,
             dropped: None,
+            dragged: HashSet::new(),
+            drag_ended: None,
             resync_until: 0,
             resync_step: RESYNC_DELAYS.len(),
             monitor_retries: 0,
@@ -941,6 +948,7 @@ impl App {
             virtual_screen: self.virtual_screen(),
             park_free: self.quick_hidden && !self.config.quick_hide.keep_free_icons,
             covered: &self.state.covered_free_icons,
+            dragged: &self.dragged,
         })
     }
 
@@ -967,6 +975,12 @@ impl App {
         let mut expected = targets.clone();
         for (k, it) in &self.items {
             expected.entry(k.clone()).or_insert(it.pos);
+        }
+        // Dragged icons: from where they left, to notice the drop.
+        for k in &self.dragged {
+            if let Some(p) = self.expected.get(k) {
+                expected.insert(k.clone(), *p);
+            }
         }
         for (k, p) in &targets {
             if let Some(it) = self.items.get_mut(k) {
@@ -1188,7 +1202,8 @@ impl App {
         // handles it too: otherwise the dropped icons would be taken for
         // free icons covered by the fence, and hidden.
         if self.check_user_moves || self.dropped.is_some() {
-            let spot = if std::mem::take(&mut self.check_user_moves) {
+            let checking = std::mem::take(&mut self.check_user_moves);
+            let spot = if checking {
                 self.dropped.take()
             } else {
                 self.dropped
@@ -1243,6 +1258,14 @@ impl App {
             }
             if !back.is_empty() {
                 self.worker.send(Cmd::Move(back));
+            }
+            // Laid out again by Bento Desk from now on.
+            if checking {
+                self.dragged.clear();
+            } else {
+                for (key, _) in &joining {
+                    self.dragged.remove(key);
+                }
             }
         }
         if changed {
